@@ -305,6 +305,37 @@ void testCarveCategoryFilterIsEngaged(const fs::path& dir) {
           "and the candidate count cannot grow because of a filter");
 }
 
+// A single-file --dry-run used to reach the confirmation and erase path. It must
+// leave every observable property of the file untouched and never report an
+// erase.
+void testSingleFileDryRunIsNonDestructive(const fs::path& dir) {
+    std::printf("erase-file --dry-run leaves the file untouched\n");
+    const fs::path file = makeFile(dir / "dry-run.txt", 16 * 1024, 4);
+    const std::string before = readWhole(file);
+    const auto sizeBefore = fs::file_size(file);
+    const auto mtimeBefore = fs::last_write_time(file);
+    const auto permissionsBefore = fs::status(file).permissions();
+
+    const std::string output = runCli(
+        {"erase-file", file.string(), "--dry-run", "--expect-name",
+         file.filename().string(), "--no-progress"});
+
+    check(output.find("*** DRY RUN - nothing was written ***") !=
+              std::string::npos,
+          "the command reports a dry run");
+    check(output.find("No file was opened for writing") != std::string::npos,
+          "the output says nothing was written");
+    check(output.find("erased:") == std::string::npos,
+          "the output does not claim the file was erased");
+    check(fs::exists(file), "the file still exists");
+    check(fs::file_size(file) == sizeBefore, "the size is unchanged");
+    check(readWhole(file) == before, "the contents are unchanged");
+    check(fs::last_write_time(file) == mtimeBefore,
+          "the modification time is unchanged");
+    check(fs::status(file).permissions() == permissionsBefore,
+          "the permissions are unchanged");
+}
+
 // --identity-confirmed could not clear the gate it exists to clear: the flag was
 // parsed and echoed, and never reached the attestation the evidence gates read.
 void testIdentityAttestationReachesTheRecord(const fs::path& dir) {
@@ -367,6 +398,7 @@ int main() {
     testSearchLimitIsEnforcedByTheEraser(dir);
     testCarveOutputCapIsEnforced(dir);
     testCarveCategoryFilterIsEngaged(dir);
+    testSingleFileDryRunIsNonDestructive(dir);
     testIdentityAttestationReachesTheRecord(dir);
 
     fs::remove_all(dir, ec);

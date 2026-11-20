@@ -1883,6 +1883,23 @@ Result<void> CliApplication::eraseFileOrFolder(const CliOptions& options) {
             "use 'sanitize' for a device and 'erase-folder' for a directory.");
     }
 
+    // A single file needs its own dry-run path. The folder path below cannot
+    // stand in for it, and reaching confirmation or the eraser here would make
+    // --dry-run destructive.
+    if (!folder && options.dryRun) {
+        std::cout << "*** DRY RUN - nothing was written ***\n";
+        std::cout << "  File:      " << options.devicePath << "\n";
+        std::cout << "  Size:      " << properties.sizeBytes << " bytes\n";
+        std::cout << "  Method:    "
+                  << eraseMethodToString(eraseMethodFromString(options.eraseMethod))
+                  << "\n";
+        std::cout << "  Passes:    " << options.erasePasses << "\n";
+        std::cout << "  Probes:    " << options.probeCount << "\n";
+        std::cout << "  Would erase this file and remove its directory entry.\n";
+        std::cout << "  No file was opened for writing and nothing was removed.\n";
+        return Result<void>::success();
+    }
+
     EraseOptions eraseOptions;
     eraseOptions.method = eraseMethodFromString(options.eraseMethod);
     eraseOptions.passes = options.erasePasses;
