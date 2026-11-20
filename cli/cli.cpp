@@ -272,7 +272,11 @@ EvidenceRegistration registrationFromSanitization(const EvidenceBundle& bundle,
     registration.record.targetType = mediaTypeToString(bundle.device.mediaType);
     registration.record.deviceModel = bundle.device.model;
     registration.record.status =
-        bundle.execution.state == JobState::COMPLETED ? "SUCCESS" : "FAILED";
+        bundle.execution.state == JobState::COMPLETED &&
+                (bundle.validation.result == ValidationResult::ACCEPTED ||
+                 bundle.validation.result == ValidationResult::ACCEPTED_WITH_LIMITATIONS)
+            ? "SUCCESS"
+            : "FAILED";
     registration.record.createdAt = bundle.generatedAt;
     registration.record.bundlePath = path;
     registration.record.bundleSha256 = sha256;
@@ -3591,6 +3595,23 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
                 : finalStatus.errorMessage);
     }
 
+    // Completion is not acceptance. A verification FAIL or an inconclusive
+    // validation is still a job whose result must not be reported to a script as
+    // success: the execution finished, but the outcome was rejected.
+    if (evidence.validation.result == ValidationResult::REJECTED ||
+        evidence.validation.result == ValidationResult::INCONCLUSIVE) {
+        std::string reason =
+            "Sanitization completed but validation was " +
+            validationToString(evidence.validation.result);
+        if (!evidence.validation.reasoning.empty()) {
+            reason += ": " + evidence.validation.reasoning;
+        }
+        return Result<void>::err(
+            ErrorCode::VALIDATION_FAILED, reason,
+            "Do not treat this job as a successful sanitization. Inspect the "
+            "recorded verification and validation reasoning.");
+    }
+
     return Result<void>::success();
 }
 
@@ -3646,14 +3667,43 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
         plan.limitations.addText(limitation);
     }
 
-    VerificationEngine engine;
-    auto verification = engine.verify(plan, bundle.value().execution, nullptr);
-    if (verification.isError()) {
-        return Result<void>::err(verification.error());
+    // The bundle is the system of record. Re-running verification against the
+    // live target would read whatever medium is at that path now, which need not
+    // be the one that was sanitized: the device may be unplugged, reattached,
+    // or replaced. A host-overwrite read-back is therefore never re-executed
+    // here. The recorded result is shown, and old bundles without one are
+    // inconclusive rather than guessed.
+    VerificationReport verification = bundle.value().verification;
+    const bool fromRecord = !verification.evidence.empty();
+    if (!fromRecord) {
+        if (plan.selectedMethod == SanitizationMethod::OVERWRITE_HOST) {
+            verification.jobId = plan.jobId;
+            verification.timestamp = std::chrono::system_clock::now();
+            verification.result = VerificationResult::INCONCLUSIVE;
+            verification.evidence.push_back({
+                "host_read_back",
+                "Recorded read-back result",
+                false,
+                "This bundle contains no recorded read-back result, and live "
+                "media was not read because the path may no longer refer to the "
+                "sanitized target.",
+                {LimitationId::NO_VERIFICATION}
+            });
+            verification.scope.push_back(
+                "No read-back result was recorded; live media was not read");
+            verification.limitations.add(LimitationId::NO_VERIFICATION);
+        } else {
+            VerificationEngine engine;
+            auto derived = engine.verify(plan, bundle.value().execution, nullptr);
+            if (derived.isError()) {
+                return Result<void>::err(derived.error());
+            }
+            verification = derived.value();
+        }
     }
 
     if (options.jsonOutput) {
-        nlohmann::json j = verification.value();
+        nlohmann::json j = verification;
         std::cout << j.dump(2) << "\n";
         return Result<void>::success();
     }
@@ -3661,8 +3711,8 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
     std::cout << "Job:            " << bundle.value().jobId << "\n";
     std::cout << "Certificate:    " << bundle.value().certificateId << "\n";
     std::cout << "Canonical hash: " << bundle.value().canonicalHash.substr(0, 16) << "...\n";
-    std::cout << "Verification:   " << verificationToString(verification.value().result) << "\n";
-    for (const auto& item : verification.value().evidence) {
+    std::cout << "Verification:   " << verificationToString(verification.result) << "\n";
+    for (const auto& item : verification.evidence) {
         std::cout << "\n  Evidence item\n";
         std::cout << "    Method:       " << item.method << "\n";
         std::cout << "    Description:  " << item.description << "\n";
@@ -3672,29 +3722,27 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
             std::cout << "    Limitation:   " << limitation << "\n";
         }
     }
-    if (!verification.value().scope.empty()) {
+    if (!verification.scope.empty()) {
         std::cout << "\n  Scope\n";
-        for (const auto& line : verification.value().scope) {
+        for (const auto& line : verification.scope) {
             std::cout << "    - " << line << "\n";
         }
     }
-    for (const auto& limitation : verification.value().limitations) {
+    for (const auto& limitation : verification.limitations) {
         std::cout << "  Limitation: " << limitation << "\n";
     }
 
-    // What was actually recorded, so the re-derivation above can be compared
-    // against the original rather than replacing it silently.
-    const auto& recorded = bundle.value().verification;
-    if (recorded.result != verification.value().result) {
-        std::cout << "\n  NOTE: the bundle recorded "
-                  << verificationToString(recorded.result)
-                  << " at the time of the sanitization. The result above is\n"
-                     "        re-derived from the recorded plan and execution. Both\n"
-                     "        are shown because neither supersedes the other.";
+    if (fromRecord) {
+        std::cout << "\nNote: this is the verification recorded in the bundle. It was\n"
+                     "      not re-run against the device, because the path may no\n"
+                     "      longer refer to the sanitized target. It is not\n"
+                     "      independent verification and cannot establish that the\n"
+                     "      recorded events occurred.\n";
+    } else {
+        std::cout << "\nNote: this verification was re-derived from the recorded\n"
+                     "      execution because the bundle contained no verification\n"
+                     "      items. It is not independent verification.\n";
     }
-    std::cout << "\nNote: this verification was produced by the same tool that ran the\n"
-                 "sanitization, from the record it wrote. It is not independent\n"
-                 "verification and cannot establish that the recorded events occurred.\n";
     return Result<void>::success();
 }
 

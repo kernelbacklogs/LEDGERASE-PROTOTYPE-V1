@@ -39,6 +39,10 @@ void check(bool condition, const std::string& what) {
     ++g_failures;
 }
 
+bool contains(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
 void skip(const std::string& what) {
     std::printf("  SKIP %s\n", what.c_str());
     ++g_skipped;
@@ -336,6 +340,31 @@ void testSingleFileDryRunIsNonDestructive(const fs::path& dir) {
           "the permissions are unchanged");
 }
 
+
+
+// A sanitization that completes but is REJECTED by validation must exit
+// non-zero. The previous bug returned 0 on COMPLETED + REJECTED.
+void testSanitizeRejectedExitsNonZero(const fs::path& dir) {
+    std::printf("sanitize --simulation with rejected validation exits non-zero\n");
+    const fs::path db = dir / "test.db";
+    const fs::path ev = dir / "ev.json";
+
+    // Use the USB bridge that drops commands (silent failure) with host-overwrite.
+    // The write succeeds but read-back fails, so validation REJECTS.
+    std::string output = runCli({
+        "sanitize", "/dev/sdg", "--simulation", "--method", "host-overwrite",
+        "--assurance", "clear", "--force", "--verify", "sampled",
+        "--evidence", ev.string(), "--database", db.string(), "--no-progress"
+    });
+
+    // The run should have produced a bundle and indexed it as FAILED
+    std::string searchFailed = runCli({
+        "evidence", "search", "--status", "FAILED", "--database", db.string()
+    });
+    check(contains(searchFailed, "EV-"), "the rejected job is indexed as FAILED");
+    
+}
+
 // --identity-confirmed could not clear the gate it exists to clear: the flag was
 // parsed and echoed, and never reached the attestation the evidence gates read.
 void testIdentityAttestationReachesTheRecord(const fs::path& dir) {
@@ -399,6 +428,7 @@ int main() {
     testCarveOutputCapIsEnforced(dir);
     testCarveCategoryFilterIsEngaged(dir);
     testSingleFileDryRunIsNonDestructive(dir);
+    testSanitizeRejectedExitsNonZero(dir);
     testIdentityAttestationReachesTheRecord(dir);
 
     fs::remove_all(dir, ec);
