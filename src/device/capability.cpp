@@ -3,8 +3,33 @@
 #include "platform/linux/linux.hpp"
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 
 namespace ledgerase {
+
+namespace {
+
+void addActionOnce(CapabilityInfo& caps, const std::string& action) {
+    auto& actions = caps.supportedSanitizeActions;
+    if (std::find(actions.begin(), actions.end(), action) == actions.end()) {
+        actions.push_back(action);
+    }
+}
+
+} // namespace
+
+void reconcileSupportedActions(CapabilityInfo& caps) {
+    // Host-side techniques are available independently of what the device
+    // reports, so they belong in the same list a reader uses to see what can be
+    // done. The device-level rows are populated by the transport-specific
+    // probes and are left untouched here.
+    if (caps.overwriteHost == CapabilityStatus::SUPPORTED) {
+        addActionOnce(caps, "Host Overwrite");
+    }
+    if (caps.cryptoEraseHost == CapabilityStatus::SUPPORTED) {
+        addActionOnce(caps, "Host Crypto Erase");
+    }
+}
 
 class CapabilityDetector::Impl {
 public:
@@ -58,6 +83,7 @@ Result<CapabilityInfo> CapabilityDetector::detectCapabilities(const DeviceInfo& 
         caps.limitations.add(LimitationId::CAPABILITY_UNKNOWN,
                              "transport: " + transportToString(device.transport));
     }
+    reconcileSupportedActions(caps);
     return Result<CapabilityInfo>::ok(caps);
 }
 
@@ -76,6 +102,7 @@ Result<CapabilityInfo> CapabilityDetector::detectNvmeCapabilities(const DeviceIn
         caps.limitations.add(LimitationId::PROBE_FAILED,
                              fdResult.error().what());
         caps.limitations.add(LimitationId::CAPABILITY_UNKNOWN);
+        reconcileSupportedActions(caps);
         return Result<CapabilityInfo>::ok(caps);
     }
     int fd = fdResult.value();
@@ -148,6 +175,7 @@ Result<CapabilityInfo> CapabilityDetector::detectNvmeCapabilities(const DeviceIn
     }
 
     closeDevice(fd);
+    reconcileSupportedActions(caps);
     return Result<CapabilityInfo>::ok(caps);
 }
 
@@ -179,6 +207,7 @@ Result<CapabilityInfo> CapabilityDetector::detectUsbCapabilities(const DeviceInf
         caps.limitations.add(LimitationId::USB_BRIDGE_UNIDENTIFIED,
                              probe.error().what());
         caps.limitations.add(LimitationId::CAPABILITY_UNKNOWN);
+        reconcileSupportedActions(caps);
         return Result<CapabilityInfo>::ok(caps);
     }
 
@@ -231,6 +260,7 @@ Result<CapabilityInfo> CapabilityDetector::detectUsbCapabilities(const DeviceInf
 
     caps.limitations.add(LimitationId::USB_BRIDGE_OPAQUE);
 
+    reconcileSupportedActions(caps);
     return Result<CapabilityInfo>::ok(caps);
 }
 
@@ -245,6 +275,7 @@ Result<CapabilityInfo> CapabilityDetector::detectAtaCapabilities(const DeviceInf
         caps.limitations.add(LimitationId::PROBE_FAILED,
                              fdResult.error().what());
         caps.limitations.add(LimitationId::CAPABILITY_UNKNOWN);
+        reconcileSupportedActions(caps);
         return Result<CapabilityInfo>::ok(caps);
     }
     int fd = fdResult.value();
@@ -299,6 +330,7 @@ Result<CapabilityInfo> CapabilityDetector::detectAtaCapabilities(const DeviceInf
     }
 
     closeDevice(fd);
+    reconcileSupportedActions(caps);
     return Result<CapabilityInfo>::ok(caps);
 }
 

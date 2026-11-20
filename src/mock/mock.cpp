@@ -1,4 +1,5 @@
 #include "mock.hpp"
+#include "ledgerase/capability.hpp"
 #include "ledgerase/types.hpp"
 #include "ledgerase/error.hpp"
 #include <chrono>
@@ -148,6 +149,10 @@ Result<CapabilityInfo> MockBackend::detectCapabilities(const DeviceInfo& device)
                 config.type == MockDeviceType::USB_BRIDGE_DROPS_COMMANDS) {
                 caps.limitations.add(LimitationId::USB_BRIDGE_OPAQUE);
             }
+            // The same reconciliation the real detector applies: a mock run
+            // must not be the one path that reports host overwrite as
+            // SUPPORTED while listing no supported actions.
+            reconcileSupportedActions(caps);
             return Result<CapabilityInfo>::ok(caps);
         }
     }

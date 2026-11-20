@@ -16,6 +16,7 @@
 #include "ledgerase/types.hpp"
 #include "ledgerase/error.hpp"
 #include "ledgerase/policy.hpp"
+#include "mock/mock.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -331,6 +332,64 @@ void testUnidentifiedBusStillPlansClear() {
     check(purge.isError(), "PURGE is still refused rather than downgraded");
 }
 
+void testSupportedActionsAgreeWithCapabilities() {
+    std::printf("supported actions agree with the capability rows\n");
+
+    // The detector's unidentified-bus path used to set host_overwrite to
+    // SUPPORTED and leave supported_actions empty, so a reader of the list
+    // concluded that no technique existed.
+    ledgerase::CapabilityDetector detector;
+    ledgerase::DeviceInfo device;
+    device.path = "/dev/fake0";
+    device.transport = ledgerase::TransportType::UNKNOWN;
+    const auto caps = detector.detectCapabilities(device);
+    check(caps.ok(), "capabilities are detected for an unidentified bus");
+    if (caps.ok()) {
+        bool listsHostOverwrite = false;
+        for (const std::string& action : caps.value().supportedSanitizeActions) {
+            if (action == "Host Overwrite") listsHostOverwrite = true;
+        }
+        check(listsHostOverwrite,
+              "an available host overwrite appears in supported_actions");
+        check(!caps.value().supportedSanitizeActions.empty(),
+              "supported_actions is not empty while a technique is available");
+
+        // Reconciliation must be idempotent: calling it twice must not list the
+        // same action twice, which would inflate evidence and reports.
+        auto twice = caps.value();
+        ledgerase::reconcileSupportedActions(twice);
+        ledgerase::reconcileSupportedActions(twice);
+        int hostOverwrites = 0;
+        for (const std::string& action : twice.supportedSanitizeActions) {
+            if (action == "Host Overwrite") ++hostOverwrites;
+        }
+        check(hostOverwrites == 1, "reconciliation does not duplicate actions");
+    }
+
+    // The USB mock config starts with an empty action list, reproducing the
+    // observation in the hardware validation report.
+    const auto config = ledgerase::MockBackend::createMockUsbBridgePassthrough();
+    ledgerase::MockBackend backend;
+    backend.addDevice(config);
+    ledgerase::DeviceInfo mockDevice;
+    mockDevice.path = config.path;
+    const auto mockCaps = backend.detectCapabilities(mockDevice);
+    check(mockCaps.ok(), "USB mock capabilities are detected");
+    if (mockCaps.ok()) {
+        check(mockCaps.value().overwriteHost ==
+                  ledgerase::CapabilityStatus::SUPPORTED,
+              "the USB mock still reports host overwrite as supported");
+        check(!mockCaps.value().supportedSanitizeActions.empty(),
+              "the USB mock no longer reports an empty action list");
+        bool listsHostOverwrite = false;
+        for (const std::string& action : mockCaps.value().supportedSanitizeActions) {
+            if (action == "Host Overwrite") listsHostOverwrite = true;
+        }
+        check(listsHostOverwrite,
+              "the USB mock lists the host overwrite it supports");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -340,6 +399,7 @@ int main() {
     testNvmeUnaffected();
     testSataUnaffected();
     testHostTechniqueSurvivesUnknownBus();
+    testSupportedActionsAgreeWithCapabilities();
     testUnidentifiedBusStillPlansClear();
 
     if (g_failures == 0) {
