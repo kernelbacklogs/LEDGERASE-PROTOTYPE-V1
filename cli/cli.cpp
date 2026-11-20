@@ -450,6 +450,14 @@ bool commandTakesTarget(const std::string& command) {
            command == "capabilities" || command == "inspect";
 }
 
+// Only the command that can actually overwrite the target gets the destructive
+// banner. inspect, capabilities and plan take the same positional argument but
+// never write to it; announcing "WILL BE OVERWRITTEN" on them trained operators
+// to ignore the one warning that matters.
+bool commandCanWriteTarget(const std::string& command) {
+    return command == "sanitize";
+}
+
 // The schema of an evidence bundle on disk, or an empty string when the file
 // is not an evidence bundle.
 //
@@ -1441,17 +1449,20 @@ int CliApplication::run(int argc, char* argv[]) {
     }
 
 
-    // Announce the mode on every command that acts on a sanitization target, so
-    // output can never be mistaken for something it is not.
+    // Announce the mode on the command that can actually overwrite the target,
+    // so output can never be mistaken for something it is not. The read-only
+    // target commands (inspect, capabilities, plan) do not print it: a banner
+    // claiming an overwrite on a command that does no such thing makes the
+    // warning on `sanitize` easy to ignore.
     //
-    // Two things had to be right here. The banner is keyed on "does this command
-    // take a target", not on "was a path given" - `verify-log <file>` takes a
-    // path too, and announcing a disk image would be nonsense. And the real-mode
-    // banner is keyed on "is this a real sanitizable target", not on "does the
-    // path start with /dev/": a disk image IS destructively overwritten, and
-    // under the old test it produced no banner at all, so the one case that is
-    // neither hardware nor a simulation was the quietest.
-    if (commandTakesTarget(options.command)) {
+    // Two things had to be right here. The banner is keyed on "could this
+    // command write to a target", not on "was a path given" - `verify-log
+    // <file>` takes a path too, and announcing a disk image would be nonsense.
+    // And the real-mode banner is keyed on "is this a real sanitizable target",
+    // not on "does the path start with /dev/": a disk image IS destructively
+    // overwritten, and under the old test it produced no banner at all, so the
+    // one case that is neither hardware nor a simulation was the quietest.
+    if (commandTakesTarget(options.command) && commandCanWriteTarget(options.command)) {
         if (pImpl_->simulationMode) {
             std::cout << "*** SIMULATION MODE - MOCK DEVICES, NO REAL TARGET IS TOUCHED ***\n";
         } else if (!options.devicePath.empty()) {

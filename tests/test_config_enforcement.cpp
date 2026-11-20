@@ -414,6 +414,27 @@ void testIdentityAttestationReachesTheRecord(const fs::path& dir) {
                                      : withoutOutput.substr(0, 60)) + ")");
 }
 
+void testReadOnlyCommandsDoNotShowDestructiveBanner(const fs::path& dir) {
+    std::printf("read-only target commands do not claim to overwrite\n");
+    const fs::path image = dir / "read-only-banner.img";
+    makeFile(image, 4096, 91);
+
+    for (const char* command : {"inspect", "capabilities", "plan"}) {
+        const std::string out = runCli({command, image.string(), "--assurance", "clear"});
+        check(!contains(out, "WILL BE OVERWRITTEN IN PLACE"),
+              std::string(command) + " does not announce an overwrite");
+        check(!contains(out, "DESTRUCTIVE ACTIONS POSSIBLE"),
+              std::string(command) + " does not announce a destructive action");
+    }
+
+    // The warning must still be there on the command that can actually write.
+    const std::string destructive = runCli(
+        {"sanitize", image.string(), "--dry-run", "--assurance", "clear",
+         "--force", "--no-progress"});
+    check(contains(destructive, "WILL BE OVERWRITTEN IN PLACE"),
+          "sanitize still announces that the image will be overwritten");
+}
+
 } // namespace
 
 int main() {
@@ -430,6 +451,7 @@ int main() {
     testSingleFileDryRunIsNonDestructive(dir);
     testSanitizeRejectedExitsNonZero(dir);
     testIdentityAttestationReachesTheRecord(dir);
+    testReadOnlyCommandsDoNotShowDestructiveBanner(dir);
 
     fs::remove_all(dir, ec);
 
