@@ -59,7 +59,8 @@ bool contains(const std::string& haystack, const std::string& needle) {
 
 // The date filter test must use the actual current day. A hard-coded date made
 // the suite pass only on the day it was written and fail everywhere else.
-std::string todayUtc() {
+// Only the CLI half of this suite uses it, so it is unused when BUILD_CLI=OFF.
+[[maybe_unused]] std::string todayUtc() {
     const std::time_t now = std::time(nullptr);
     const std::tm* utc = std::gmtime(&now);
     char buffer[16] = {};
