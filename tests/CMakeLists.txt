@@ -251,6 +251,16 @@ target_include_directories(test_device_readonly PRIVATE
 )
 add_test(NAME test_device_readonly COMMAND test_device_readonly)
 
+# RAID state: sysfs must establish "no RAID"; an undetermined state is a
+# blocking safety failure. Driven through a synthetic sysfs tree, so no real
+# block device is touched.
+add_executable(test_raid_status test_raid_status.cpp)
+target_link_libraries(test_raid_status PRIVATE ledgerase-core)
+target_include_directories(test_raid_status PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME test_raid_status COMMAND test_raid_status)
+
 # A suite that could not run a check because the environment does not support
 # it exits with kSkipExitCode (see tests/test_support.hpp), and CTest is told
 # to read that exit code as "Skipped" rather than as a pass. A gap in what was

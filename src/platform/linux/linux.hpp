@@ -598,6 +598,25 @@ std::string getBootDevice();
 std::vector<std::string> getActiveSwapDevices();
 bool isDeviceMapperInUse(const std::string& devicePath);
 bool isLvmInUse(const std::string& devicePath);
+
+// Whether sysfs establishes that RAID uses this device. The answer has three
+// values on purpose: "no RAID" is a fact that must be *established*, not the
+// default returned when the answer could not be found. Callers making a
+// destructive decision must fail closed on UNDETERMINED.
+enum class RaidStatus {
+    NOT_IN_USE,    // sysfs was readable and says there is no md array here
+    IN_USE,        // an md array or md holder is present
+    UNDETERMINED,  // no sysfs entry, an I/O error, or malformed md metadata
+};
+
+// sysfsBase is a parameter so a test can drive a synthetic /sys-shaped tree;
+// no real block device or privilege is needed to exercise every state.
+RaidStatus raidStatus(const std::string& devicePath,
+                      const std::string& sysfsBase = "/sys");
+
+// Convenience wrapper for read-only callers that only need the boolean. A
+// determination that could not be established is deliberately false here, so
+// this must not be used to decide whether a destructive operation may proceed.
 bool isRaidInUse(const std::string& devicePath);
 
 // ---------------------------------------------------------------------------
