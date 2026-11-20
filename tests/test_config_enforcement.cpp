@@ -435,6 +435,32 @@ void testReadOnlyCommandsDoNotShowDestructiveBanner(const fs::path& dir) {
           "sanitize still announces that the image will be overwritten");
 }
 
+void testPlanTextReflectsVerifyDepth(const fs::path& dir) {
+    std::printf("the plan describes the read-back depth that was requested\n");
+    const fs::path image = dir / "verify-depth.img";
+    makeFile(image, 4096, 92);
+
+    const std::string sampled = runCli(
+        {"plan", image.string(), "--assurance", "clear"});
+    const std::string full = runCli(
+        {"plan", image.string(), "--assurance", "clear", "--verify", "full"});
+
+    check(contains(sampled, "read-back of sampled sectors"),
+          "the default plan describes a sampled read-back");
+    check(contains(full, "full read-back of every sector"),
+          "--verify full is shown in the plan");
+    check(!contains(full, "read-back of sampled sectors"),
+          "the full plan does not still describe a sample");
+
+    const std::string fullVerbose = runCli(
+        {"plan", image.string(), "--assurance", "clear", "--verify", "full",
+         "--verbose"});
+    check(contains(fullVerbose, "Verification Depth: full"),
+          "the verbose plan names the selected depth");
+    check(contains(fullVerbose, "Read back every sector"),
+          "the verbose plan lists the full read-back step");
+}
+
 } // namespace
 
 int main() {
@@ -452,6 +478,7 @@ int main() {
     testSanitizeRejectedExitsNonZero(dir);
     testIdentityAttestationReachesTheRecord(dir);
     testReadOnlyCommandsDoNotShowDestructiveBanner(dir);
+    testPlanTextReflectsVerifyDepth(dir);
 
     fs::remove_all(dir, ec);
 

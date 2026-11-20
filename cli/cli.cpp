@@ -3175,9 +3175,12 @@ Result<void> CliApplication::createPlan(const CliOptions& options) {
     // pass count is not an input to method selection and so is not seen by
     // plan().
     SanitizationPlanner::applyOverwritePassCount(plan, options.overwritePassCount);
-    plan.verifyDepth = options.verifyDepth == "full"
-                           ? SanitizationPlan::VerifyDepth::FULL
-                           : SanitizationPlan::VerifyDepth::SAMPLED;
+    // Regenerates the verification steps with the chosen depth; assigning the
+    // field alone leaves the plan text describing the default sampled read-back.
+    pImpl_->planner.applyVerifyDepth(
+        plan, options.verifyDepth == "full"
+                  ? SanitizationPlan::VerifyDepth::FULL
+                  : SanitizationPlan::VerifyDepth::SAMPLED);
 
 
     auto reportResult = pImpl_->planner.generatePlanReport(plan, options.verbose);
@@ -3310,9 +3313,12 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
     // `sanitize --verify full` silently verified with the 64-sector sample: the
     // flag was accepted, the plan command showed it, and the run that actually
     // destroyed the media did not use it.
-    plan.verifyDepth = options.verifyDepth == "full"
-                           ? SanitizationPlan::VerifyDepth::FULL
-                           : SanitizationPlan::VerifyDepth::SAMPLED;
+    // Regenerates the verification steps with the chosen depth; assigning the
+    // field alone leaves the plan text describing the default sampled read-back.
+    pImpl_->planner.applyVerifyDepth(
+        plan, options.verifyDepth == "full"
+                  ? SanitizationPlan::VerifyDepth::FULL
+                  : SanitizationPlan::VerifyDepth::SAMPLED);
     // The plan-dependent safety checks, added to the report that is already in
     // hand. Until now the method-support check and the capability limitations
     // were implemented and called from nowhere, so a run that reached this point

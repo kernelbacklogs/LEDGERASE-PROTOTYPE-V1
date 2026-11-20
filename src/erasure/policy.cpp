@@ -449,7 +449,8 @@ std::vector<std::string> SanitizationPolicyEngine::getStandardReferences(Sanitiz
     return refs;
 }
 
-std::vector<std::string> SanitizationPolicyEngine::getVerificationPlan(SanitizationMethod method) {
+std::vector<std::string> SanitizationPolicyEngine::getVerificationPlan(
+    SanitizationMethod method, SanitizationPlan::VerifyDepth depth) {
     std::vector<std::string> plan;
     plan.push_back("Verify device-reported completion status");
     plan.push_back("Check device status registers for errors");
@@ -471,9 +472,15 @@ std::vector<std::string> SanitizationPolicyEngine::getVerificationPlan(Sanitizat
             break;
         case SanitizationMethod::OVERWRITE_HOST:
             plan.push_back("Verify write completion and flush");
-            plan.push_back("Read back sampled sectors and confirm the written pattern");
-            plan.push_back("Record the sample locations and the fraction of the "
-                           "device they cover, so the scope of the evidence is explicit");
+            if (depth == SanitizationPlan::VerifyDepth::FULL) {
+                plan.push_back("Read back every sector and confirm the written pattern");
+                plan.push_back("Record full-device coverage: every sector was "
+                               "read back, not a sample");
+            } else {
+                plan.push_back("Read back sampled sectors and confirm the written pattern");
+                plan.push_back("Record the sample locations and the fraction of the "
+                               "device they cover, so the scope of the evidence is explicit");
+            }
             break;
         default:
             break;
@@ -935,10 +942,19 @@ Result<std::string> SanitizationPlanner::generatePlanReport(const SanitizationPl
         }
         short_oss << "  Limits:     " << plan.limitations.size()
                   << " recorded (--verbose lists them)\n";
-        // The plan's verification steps are five lines of procedure. The short
-        // form names what will be checked, not the order.
-        short_oss << "  Verify:     device-reported completion and "
-                     "read-back of sampled sectors";
+        // The plan's verification steps are lines of procedure. The short form
+        // names what will be checked, not the order. Only a host overwrite has
+        // a read-back, and its depth is an operator choice: calling it
+        // "sampled" when the job will read the whole medium understates what
+        // will actually be done.
+        short_oss << "  Verify:     device-reported completion";
+        if (plan.selectedMethod == SanitizationMethod::OVERWRITE_HOST) {
+            if (plan.verifyDepth == SanitizationPlan::VerifyDepth::FULL) {
+                short_oss << " and a full read-back of every sector";
+            } else {
+                short_oss << " and read-back of sampled sectors";
+            }
+        }
         if (plan.verificationPlan.size() > 2) {
             short_oss << " (" << plan.verificationPlan.size() << " steps)";
         }
@@ -994,6 +1010,11 @@ Result<std::string> SanitizationPlanner::generatePlanReport(const SanitizationPl
     }
     oss << "\n";
 
+    oss << "Verification Depth: "
+        << (plan.verifyDepth == SanitizationPlan::VerifyDepth::FULL
+                ? "full (every sector is read back)"
+                : "sampled (a stated fraction is read back)")
+        << "\n";
     oss << "Verification Plan:\n";
     for (const auto& step : plan.verificationPlan) {
         oss << "  - " << step << "\n";
@@ -1084,6 +1105,14 @@ void SanitizationPlanner::applyOverwritePassCount(SanitizationPlan& plan,
         "overprovisioning, where a host cannot address all areas that may hold "
         "the target data. The extra passes do not reach media the host cannot "
         "address.");
+}
+
+void SanitizationPlanner::applyVerifyDepth(SanitizationPlan& plan,
+                                           SanitizationPlan::VerifyDepth depth) {
+    plan.verifyDepth = depth;
+    // The steps were generated at plan() time with the default depth. Leaving
+    // them there is what made a --verify full plan still say "sampled sectors".
+    plan.verificationPlan = engine_.getVerificationPlan(plan.selectedMethod, depth);
 }
 
 } // namespace ledgerase

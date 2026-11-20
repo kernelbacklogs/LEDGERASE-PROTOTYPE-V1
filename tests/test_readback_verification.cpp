@@ -6,6 +6,7 @@
 
 #include "ledgerase/sanitization.hpp"
 #include "ledgerase/verification.hpp"
+#include "ledgerase/policy.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -249,6 +250,65 @@ void testZeroCapacityIsRejected() {
           "sampled read-back refuses zero capacity");
 }
 
+bool anyStepContains(const std::vector<std::string>& steps,
+                     const std::string& needle) {
+    for (const std::string& step : steps) {
+        if (step.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void testVerificationPlanReflectsSelectedDepth() {
+    std::printf("the verification plan states the selected read-back depth\n");
+    SanitizationPolicyEngine engine(SanitizationPolicyEngine::createDefaultPolicy());
+
+    const auto sampled = engine.getVerificationPlan(
+        SanitizationMethod::OVERWRITE_HOST, SanitizationPlan::VerifyDepth::SAMPLED);
+    check(anyStepContains(sampled, "sampled sectors"),
+          "the sampled plan says sectors are sampled");
+    check(!anyStepContains(sampled, "every sector"),
+          "the sampled plan does not claim full coverage");
+
+    const auto full = engine.getVerificationPlan(
+        SanitizationMethod::OVERWRITE_HOST, SanitizationPlan::VerifyDepth::FULL);
+    check(anyStepContains(full, "every sector"),
+          "the full plan says every sector is read back");
+    check(!anyStepContains(full, "sampled"),
+          "the full plan no longer describes a sample");
+
+    SanitizationPlanner planner(engine);
+    SanitizationPlan plan;
+    plan.selectedMethod = SanitizationMethod::OVERWRITE_HOST;
+    plan.verificationPlan = sampled;
+    planner.applyVerifyDepth(plan, SanitizationPlan::VerifyDepth::FULL);
+    check(plan.verifyDepth == SanitizationPlan::VerifyDepth::FULL,
+          "applying the depth updates the field");
+    check(anyStepContains(plan.verificationPlan, "every sector"),
+          "applying the depth also regenerates the steps");
+
+    const auto shortReport = planner.generatePlanReport(plan, false);
+    check(shortReport.ok(), "a short plan report is produced");
+    if (shortReport.ok()) {
+        check(shortReport.value().find("full read-back of every sector") !=
+                  std::string::npos,
+              "the short report describes a full read-back");
+        check(shortReport.value().find("read-back of sampled sectors") ==
+                  std::string::npos,
+              "the short report does not still say sampled");
+    }
+
+    const auto longReport = planner.generatePlanReport(plan, true);
+    check(longReport.ok(), "a verbose plan report is produced");
+    if (longReport.ok()) {
+        check(longReport.value().find("Verification Depth: full") !=
+                  std::string::npos,
+              "the verbose report names the depth");
+        check(longReport.value().find("Read back every sector") !=
+                  std::string::npos,
+              "the verbose report lists the full read-back step");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -258,6 +318,7 @@ int main() {
     testSampledReadAccounting();
     testVerificationResultSeparatesFailureFromIncomplete();
     testZeroCapacityIsRejected();
+    testVerificationPlanReflectsSelectedDepth();
 
     if (g_failures == 0) {
         std::printf("\nAll read-back checks passed.\n");

@@ -72,7 +72,13 @@ public:
                                                  SanitizationCategory category);
 
     std::vector<std::string> getStandardReferences(SanitizationMethod method);
-    std::vector<std::string> getVerificationPlan(SanitizationMethod method);
+    // The read-back depth is part of the plan: "full" reads every sector,
+    // "sampled" reads a stated fraction. The default keeps existing callers
+    // that have not chosen a depth on the conservative sampled wording.
+    std::vector<std::string> getVerificationPlan(
+        SanitizationMethod method,
+        SanitizationPlan::VerifyDepth depth =
+            SanitizationPlan::VerifyDepth::SAMPLED);
     std::vector<std::string> getValidationPlan(SanitizationMethod method);
     LimitationSet getLimitations(const DeviceInfo& device,
                                              const CapabilityInfo& capabilities,
@@ -135,6 +141,13 @@ public:
     // overwritePassCount directly would silently lose the disclosure.
     static void applyOverwritePassCount(SanitizationPlan& plan,
                                         uint8_t passCount);
+
+    // Applies the operator's read-back depth after selection, regenerating the
+    // verification steps as well as the depth field. Setting the field alone
+    // leaves the plan text describing a different verification from the one
+    // that will be performed.
+    void applyVerifyDepth(SanitizationPlan& plan,
+                          SanitizationPlan::VerifyDepth depth);
 
     // The short form is the default: selected method, one-line reason, and a
     // single line naming what was ruled out when that is not already obvious
