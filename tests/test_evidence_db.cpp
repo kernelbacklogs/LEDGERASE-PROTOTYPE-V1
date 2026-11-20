@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -54,6 +55,18 @@ void skip(const std::string& what) {
 
 bool contains(const std::string& haystack, const std::string& needle) {
     return haystack.find(needle) != std::string::npos;
+}
+
+// The date filter test must use the actual current day. A hard-coded date made
+// the suite pass only on the day it was written and fail everywhere else.
+std::string todayUtc() {
+    const std::time_t now = std::time(nullptr);
+    const std::tm* utc = std::gmtime(&now);
+    char buffer[16] = {};
+    if (utc == nullptr || std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", utc) == 0) {
+        return {};
+    }
+    return std::string(buffer);
 }
 
 std::string readWhole(const fs::path& path) {
@@ -343,8 +356,10 @@ void testCliSearch(const fs::path& dir) {
     check(contains(byOperation, "EV-00001") && contains(byOperation, "EV-00002"),
           "combined operation and status filters match both records");
 
+    const std::string today = todayUtc();
+    check(!today.empty(), "the current UTC date can be established");
     const std::string byDate =
-        runCli({"evidence", "search", "--date", "2026-11-02"});
+        runCli({"evidence", "search", "--date", today});
     check(contains(byDate, "EV-0000"), "a date filter matches today's records");
 
     const std::string fromTo =

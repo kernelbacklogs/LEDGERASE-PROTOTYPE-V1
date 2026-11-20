@@ -3875,8 +3875,25 @@ Result<void> CliApplication::showReport(const CliOptions& options) {
     if (text.isError()) {
         return Result<void>::err(text.error());
     }
-    std::cout << text.value() << "\n"
-              << "Evidence canonical hash: " << hash << "\n";
+    if (options.outputFile.empty()) {
+        std::cout << text.value() << "\n"
+                  << "Evidence canonical hash: " << hash << "\n";
+    } else {
+        std::ofstream out(options.outputFile, std::ios::trunc);
+        if (!out) {
+            return Result<void>::err(
+                ErrorCode::IO_ERROR,
+                "Cannot open " + options.outputFile + " for writing: " +
+                    std::strerror(errno));
+        }
+        out << text.value() << "\nEvidence canonical hash: " << hash << "\n";
+        if (!out) {
+            return Result<void>::err(
+                ErrorCode::IO_ERROR,
+                "Failed to write " + options.outputFile);
+        }
+        std::cout << "Report written to " << options.outputFile << "\n";
+    }
     return Result<void>::success();
 }
 
@@ -4656,7 +4673,8 @@ Result<void> CliApplication::evidenceFetch(const CliOptions& options) {
     if (options.evidenceArgs.size() < 2) {
         return Result<void>::err(
             ErrorCode::INVALID_ARGUMENT, "An evidence ID is required",
-            "Usage: ledgerase-cli evidence fetch EV-00001 [--output <dir>]");
+            "Usage: ledgerase-cli evidence fetch EV-00001 "
+            "[--output-dir <dir>| --output <dir>]");
     }
     auto database = openIndex(options, false);
     if (database.isError()) {
@@ -4676,10 +4694,15 @@ Result<void> CliApplication::evidenceFetch(const CliOptions& options) {
                                      record.value().evidenceId);
     }
 
+    // --output-dir is the flag this command documents, but --output was the
+    // first spelling shipped and is still accepted so existing scripts do not
+    // break. Prefer the explicit directory flag when both are given.
     const std::string destination =
-        options.outputFile.empty()
-            ? "evidence-export/" + record.value().evidenceId
-            : options.outputFile;
+        !options.outputDirectory.empty()
+            ? options.outputDirectory
+            : (!options.outputFile.empty()
+                   ? options.outputFile
+                   : "evidence-export/" + record.value().evidenceId);
 
     // Verify before exporting, and check collisions first, so a failed run does
     // not leave a half-exported set behind.
