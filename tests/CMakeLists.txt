@@ -67,6 +67,17 @@ target_include_directories(test_usb_support PRIVATE
 )
 add_test(NAME test_usb_support COMMAND test_usb_support)
 
+# Read-back accounting: full verification must use the supplied capacity rather
+# than fstat's st_size, cover a partial final sector, and distinguish a pattern
+# mismatch from an I/O failure or a short read. Uses /dev/zero and /dev/null,
+# never a storage device.
+add_executable(test_readback_verification test_readback_verification.cpp)
+target_link_libraries(test_readback_verification PRIVATE ledgerase-core)
+target_include_directories(test_readback_verification PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME test_readback_verification COMMAND test_readback_verification)
+
 # Safety properties that are easy to lose silently: the serial confirmation must
 # fail closed, a host overwrite must not under-wipe and report success, an
 # unknown NVMe namespace must not be targeted, an unestablished capability must

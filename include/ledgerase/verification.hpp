@@ -49,8 +49,9 @@ private:
 //
 // The item is appended, not substituted, and the caller adds whatever else it
 // can evidence. result is set to PASS on a clean read-back, FAIL on a dirty one,
-// and INCONCLUSIVE when the media could not be read at all - "we could not look"
-// is not "we looked and it was clean".
+// and INCONCLUSIVE when some or all of the requested sectors could not be read -
+// "we could not look" is not "we looked and it was clean". A mismatch alongside
+// a read failure is still FAIL, because the read part found a discrepancy.
 // `exhaustive` reads every sector rather than a 64-sector sample. The two
 // support very different statements, so the caller states which one it wants
 // and the evidence records which was performed.
