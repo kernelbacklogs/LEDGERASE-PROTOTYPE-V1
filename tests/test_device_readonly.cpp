@@ -76,7 +76,7 @@ void skip(const std::string& what) {
 bool g_modeBitsEnforced = true;
 
 void probeWhetherModeBitsAreEnforced() {
-    const fs::path p = fs::temp_directory_path() / "sanitizer-perm-probe";
+    const fs::path p = fs::temp_directory_path() / ("sanitizer-perm-probe-" + std::to_string(static_cast<long long>(::getpid())));
     { std::ofstream o(p, std::ios::trunc); o << "x"; }
     std::error_code ec;
     fs::permissions(p, fs::perms::owner_read, ec);
@@ -236,7 +236,7 @@ void testDiskImageIsAnsweredOnItsOwnTerms() {
     // failures stopped implying a state, refusing the case outright would have
     // removed the project's ability to sanitize images, which is supported.
     FakeSysfs sysfs("sanitizer-ro-fake-image");
-    const fs::path image = fs::temp_directory_path() / "sanitizer-ro-image.img";
+    const fs::path image = fs::temp_directory_path() / ("sanitizer-ro-image.img-" + std::to_string(static_cast<long long>(::getpid())));
     { std::ofstream o(image, std::ios::binary | std::ios::trunc); o << "x"; }
     std::error_code ec;
     fs::permissions(image, fs::perms::owner_all, ec);
@@ -260,7 +260,7 @@ void testDiskImageIsAnsweredOnItsOwnTerms() {
         skip("this process may write a file with no write permission, so the "
              "non-writable image case could not be exercised here");
     } else {
-        const fs::path locked = fs::temp_directory_path() / "sanitizer-ro-locked.img";
+        const fs::path locked = fs::temp_directory_path() / ("sanitizer-ro-locked.img-" + std::to_string(static_cast<long long>(::getpid())));
         { std::ofstream o(locked, std::ios::trunc); o << "x"; }
         fs::permissions(locked, fs::perms::owner_read, ec);
         const plat::ReadOnlyStatus lockedStatus =
@@ -311,7 +311,7 @@ void testWriteAccessCheckDoesNotFalsePass() {
     // so the old mode-bit test reported "write permission available" to a
     // process that could not open it. A file with no rights reproduces the same
     // shape: S_IWUSR may be set while this process still cannot write.
-    const fs::path p = fs::temp_directory_path() / "sanitizer-perm-node";
+    const fs::path p = fs::temp_directory_path() / ("sanitizer-perm-node-" + std::to_string(static_cast<long long>(::getpid())));
     { std::ofstream o(p, std::ios::trunc); o << "x"; }
     std::error_code ec;
     fs::permissions(p, fs::perms::owner_read, ec);   // S_IWUSR clear
@@ -343,7 +343,7 @@ void testWriteAccessCheckDoesNotFalsePass() {
     }
 
     // And the positive case: a file this process may write.
-    const fs::path w = fs::temp_directory_path() / "sanitizer-perm-writable";
+    const fs::path w = fs::temp_directory_path() / ("sanitizer-perm-writable-" + std::to_string(static_cast<long long>(::getpid())));
     { std::ofstream o(w, std::ios::trunc); o << "x"; }
     fs::permissions(w, fs::perms::owner_all, ec);
     const Result<bool> canWrite = plat::canOpenForWrite(w.string());
@@ -356,7 +356,7 @@ void testWriteAccessCheckDoesNotFalsePass() {
 
 void testDescriptorReportsAccessMode() {
     std::printf("a descriptor reports the access mode it actually has\n");
-    const fs::path p = fs::temp_directory_path() / "sanitizer-fd-mode";
+    const fs::path p = fs::temp_directory_path() / ("sanitizer-fd-mode-" + std::to_string(static_cast<long long>(::getpid())));
     { std::ofstream o(p, std::ios::trunc); o << "x"; }
     const int ro = ::open(p.c_str(), O_RDONLY);
     const int rw = ::open(p.c_str(), O_RDWR);

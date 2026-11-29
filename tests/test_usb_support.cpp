@@ -28,6 +28,7 @@
 #include "ledgerase/error.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -389,7 +390,7 @@ void testUsbDeviceIsSubjectToTheSameSafetyRules() {
 } // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-usb-test";
+    const fs::path dir = fs::temp_directory_path() / ("sanitizer-usb-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::create_directories(dir, ec);
 

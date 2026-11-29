@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -767,7 +768,7 @@ struct Timed {
 
 int main() {
     const fs::path dir =
-        fs::temp_directory_path() / "sanitizer-carving-test";
+        fs::temp_directory_path() / ("sanitizer-carving-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);

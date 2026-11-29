@@ -55,6 +55,7 @@ jobs:
             uuid-dev \
             libblkid-dev \
             libssl-dev \
+            libsqlite3-dev \
             e2fsprogs
 
       - name: Configure

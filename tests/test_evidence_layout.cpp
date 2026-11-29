@@ -12,6 +12,7 @@
 #include "test_support.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -40,9 +41,11 @@ void skip(const std::string& what) {
     ++g_skipped;
 }
 
-// Runs the CLI with LEDGERASE_EVIDENCE_DIR set and returns its combined output.
-std::string runCli(const fs::path& evidenceDir, const std::vector<std::string>& arguments) {
+// Runs the CLI with isolated evidence/db environment and returns combined output.
+std::string runCli(const fs::path& evidenceDir, const fs::path& dbPath,
+                   const std::vector<std::string>& arguments) {
     ::setenv("LEDGERASE_EVIDENCE_DIR", evidenceDir.c_str(), 1);
+    ::setenv("LEDGERASE_DB", dbPath.c_str(), 1);
     std::string command = std::string(LEDGERASE_CLI_PATH);
     for (const std::string& argument : arguments) {
         command += " '" + argument + "'";
@@ -98,14 +101,14 @@ fs::path makeTarget(const fs::path& dir) {
     return target;
 }
 
-void testLayout(const fs::path& dir) {
+void testLayout(const fs::path& dir, const fs::path& dbPath) {
     std::printf("bundles go to audit/, reports to reports/\n");
     const fs::path root = dir / "fresh-evidence-root";  // does not exist yet
     const fs::path target = makeTarget(dir);
 
     const std::string ran = runCli(
-        root, {"sanitize", target.string(), "--assurance", "clear", "--force",
-               "--no-progress"});
+        root, dbPath, {"sanitize", target.string(), "--assurance", "clear", "--force",
+               "--no-progress", "--db", dbPath.string()});
 
     const auto bundles = jsonFilesIn(root / "audit");
     if (bundles.empty() && !jsonFilesIn(root).empty()) {
@@ -127,11 +130,11 @@ void testLayout(const fs::path& dir) {
     check(modeOf(root) == 0700 && modeOf(root / "audit") == 0700,
           "the evidence directory and audit/ were created owner-only");
 
-    const std::string listing = runCli(root, {"audit"});
+    const std::string listing = runCli(root, dbPath, {"audit"});
     check(contains(listing, jobId), "the audit listing finds the bundle in audit/");
 
     const std::string before = readWhole(bundle);
-    const std::string pdfRun = runCli(root, {"report", jobId, "--format", "pdf"});
+    const std::string pdfRun = runCli(root, dbPath, {"report", jobId, "--format", "pdf"});
     const fs::path pdf = root / "reports" / (jobId + ".pdf");
     const std::string pdfBytes = fs::exists(pdf) ? readWhole(pdf) : std::string();
     check(pdfBytes.size() > 4 && pdfBytes.compare(0, 4, "%PDF") == 0,
@@ -141,12 +144,12 @@ void testLayout(const fs::path& dir) {
     check(readWhole(bundle) == before,
           "writing the report does not change the bundle: the record stays the record");
 
-    const std::string text = runCli(root, {"report", jobId});
+    const std::string text = runCli(root, dbPath, {"report", jobId});
     check(contains(text, "Evidence canonical hash:"),
           "a text report states the canonical hash of the bundle it came from");
 }
 
-void testReportsAreNotRecords(const fs::path& dir) {
+void testReportsAreNotRecords(const fs::path& dir, const fs::path& dbPath) {
     std::printf("a file in reports/ is never read as an evidence record\n");
     const fs::path source = dir / "fresh-evidence-root" / "audit";
     const auto bundles = jsonFilesIn(source);
@@ -158,16 +161,16 @@ void testReportsAreNotRecords(const fs::path& dir) {
     fs::create_directories(root / "reports");
     fs::copy_file(bundles.front(), root / "reports" / bundles.front().filename());
 
-    const std::string listing = runCli(root, {"audit"});
+    const std::string listing = runCli(root, dbPath, {"audit"});
     check(!contains(listing, bundles.front().stem().string()),
           "the audit listing does not list a bundle copy sitting in reports/");
     const std::string shown =
-        runCli(root, {"evidence", bundles.front().stem().string()});
+        runCli(root, dbPath, {"evidence", bundles.front().stem().string()});
     check(contains(shown, "No evidence bundle for job"),
           "and 'evidence <job-id>' does not find it there either");
 }
 
-void testOlderFlatBundlesStillFound(const fs::path& dir) {
+void testOlderFlatBundlesStillFound(const fs::path& dir, const fs::path& dbPath) {
     std::printf("bundles written before the split are still found\n");
     const fs::path source = dir / "fresh-evidence-root" / "audit";
     const auto bundles = jsonFilesIn(source);
@@ -180,22 +183,22 @@ void testOlderFlatBundlesStillFound(const fs::path& dir) {
     fs::copy_file(bundles.front(), root / bundles.front().filename());
     const std::string jobId = bundles.front().stem().string();
 
-    check(contains(runCli(root, {"audit"}), jobId),
+    check(contains(runCli(root, dbPath, {"audit"}), jobId),
           "the audit listing finds a bundle that sits directly in the directory");
-    check(contains(runCli(root, {"report", jobId}), "Evidence canonical hash:"),
+    check(contains(runCli(root, dbPath, {"report", jobId}), "Evidence canonical hash:"),
           "and a report can still be made from it");
     check(!fs::exists(root / "audit"),
           "reading an older bundle does not create audit/ or move the file");
 }
 
-void testExplicitEvidencePathIsHonoured(const fs::path& dir) {
+void testExplicitEvidencePathIsHonoured(const fs::path& dir, const fs::path& dbPath) {
     std::printf("--evidence <file> still decides the location\n");
     const fs::path root = dir / "unused-evidence-root";
     const fs::path chosen = dir / "chosen-place" / "explicit.json";
     const fs::path target = makeTarget(dir);
 
-    runCli(root, {"sanitize", target.string(), "--assurance", "clear", "--force",
-                  "--no-progress", "--evidence", chosen.string()});
+    runCli(root, dbPath, {"sanitize", target.string(), "--assurance", "clear", "--force",
+                  "--no-progress", "--db", dbPath.string(), "--evidence", chosen.string()});
     if (!fs::exists(chosen)) {
         skip("the sanitize run did not produce a bundle here.");
         return;
@@ -206,15 +209,24 @@ void testExplicitEvidencePathIsHonoured(const fs::path& dir) {
 }  // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-evidence-layout-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-evidence-layout-test-" +
+                         std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
+    const fs::path home = dir / "home";
+    const fs::path state = dir / "state";
+    const fs::path dbPath = dir / "test.db";
+    fs::create_directories(home, ec);
+    fs::create_directories(state, ec);
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("XDG_STATE_HOME", state.c_str(), 1);
+    ::setenv("LEDGERASE_DB", dbPath.c_str(), 1);
 
-    testLayout(dir);
-    testReportsAreNotRecords(dir);
-    testOlderFlatBundlesStillFound(dir);
-    testExplicitEvidencePathIsHonoured(dir);
+    testLayout(dir, dbPath);
+    testReportsAreNotRecords(dir, dbPath);
+    testOlderFlatBundlesStillFound(dir, dbPath);
+    testExplicitEvidencePathIsHonoured(dir, dbPath);
 
     fs::remove_all(dir, ec);
 
@@ -223,9 +235,6 @@ int main() {
     }
     if (g_failures == 0) {
         if (g_skipped > 0) {
-            // A skipped check is a gap in what was verified. The suite says so
-            // through its exit code, so CTest records it as "Skipped" and not
-            // as "Passed".
             return kSkipExitCode;
         }
         std::printf("\nAll evidence layout checks passed.\n");

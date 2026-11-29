@@ -279,12 +279,15 @@ set_tests_properties(
     test_device_readonly
     test_folder_handling
     test_evidence_db
+    test_carve_accuracy
+    test_file_erasure
     PROPERTIES SKIP_RETURN_CODE 77
 )
 
 # These tests run the CLI binary and only exist when BUILD_CLI=ON.
 if(TARGET ledgerase-cli)
     set_tests_properties(
+        test_config_enforcement
         test_evidence_layout
         test_list_images
         test_evidence_migrate

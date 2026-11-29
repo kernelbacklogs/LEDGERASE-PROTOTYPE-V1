@@ -661,6 +661,64 @@ void testCliBackupRestore(const fs::path& dir) {
     check(contains(refused, "does not match") || contains(refused, "incomplete") ||
               contains(refused, "Refusing"),
           "a damaged backup is not restored");
+
+    // Path traversal in manifest must be rejected.
+    const fs::path traversal = dir / "backup-traversal";
+    runCli({"evidence", "backup", traversal.string()});
+    {
+        std::ifstream in((traversal / "backup.json").string());
+        nlohmann::json bad = nlohmann::json::parse(in, nullptr, false);
+        check(!bad.is_discarded(), "traversal backup manifest parses");
+        if (!bad.is_discarded() && bad.contains("artifacts") && !bad["artifacts"].empty()) {
+            bad["artifacts"][0]["backup_path"] = "../escape.json";
+            writeWhole(traversal / "backup.json", bad.dump(2));
+        }
+    }
+    const std::string travOut = runCli({"evidence","restore",traversal.string(),"--db",(dir/"state"/"trav.db").string(),"--force"});
+    check(contains(travOut, "escapes") || contains(travOut, "Refusing") || contains(travOut, "rejected"),
+          "restore rejects manifest path traversal");
+
+    // Invalid SQLite backup DB must be rejected.
+    const fs::path badSql = dir / "backup-badsql";
+    runCli({"evidence","backup",badSql.string()});
+    writeWhole(badSql / "ledgerase.db", "not a sqlite database\n");
+    const std::string badSqlOut = runCli({"evidence","restore",badSql.string(),"--db",(dir/"state"/"badsql.db").string(),"--force"});
+    check(contains(badSqlOut, "valid SQLite") || contains(badSqlOut, "integrity_check") || contains(badSqlOut, "rejected"),
+          "restore rejects invalid SQLite backup database");
+
+    // Schema mismatch must be rejected.
+    const fs::path badSchema = dir / "backup-badschema";
+    runCli({"evidence","backup",badSchema.string()});
+    {
+        sqlite3* raw = nullptr;
+        if (sqlite3_open_v2((badSchema/"ledgerase.db").c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr)==SQLITE_OK) {
+            sqlite3_exec(raw, "PRAGMA user_version=999;", nullptr, nullptr, nullptr);
+            sqlite3_close(raw);
+        }
+    }
+    const std::string badSchemaOut = runCli({"evidence","restore",badSchema.string(),"--db",(dir/"state"/"badschema.db").string(),"--force"});
+    check(contains(badSchemaOut, "schema version") || contains(badSchemaOut, "not supported"),
+          "restore rejects unsupported schema version");
+
+    // Live target DB must be refused.
+    const fs::path liveTarget = dir / "state" / "live.db";
+    {
+        auto opened = EvidenceDatabase::open(liveTarget.string(), true);
+        check(opened.ok(), "live target db opens");
+        if (opened.ok()) {
+            (void)opened.value().initialize();
+            sqlite3* raw = nullptr;
+            sqlite3_open_v2(liveTarget.string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+            char* err = nullptr;
+            sqlite3_exec(raw, "BEGIN EXCLUSIVE;", nullptr, nullptr, &err);
+            sqlite3_free(err);
+            const std::string liveOut = runCli({"evidence","restore",backupDir.string(),"--db",liveTarget.string(),"--force"});
+            check(contains(liveOut, "in use") || contains(liveOut, "cannot be restored") || contains(liveOut, "Refusing"),
+                  "restore refuses when target database is in use");
+            sqlite3_exec(raw, "ROLLBACK;", nullptr, nullptr, nullptr);
+            sqlite3_close(raw);
+        }
+    }
 }
 
 void testEvidenceIdNeverReused(const fs::path& dir) {

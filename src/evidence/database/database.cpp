@@ -1621,11 +1621,39 @@ Result<void> EvidenceDatabase::restoreFrom(const std::string& directory,
                                  "A backup directory and target path are required");
     }
     const fs::path root(directory);
-    std::ifstream input((root / "backup.json").string());
+    std::error_code ec;
+    const fs::path rootCanon = fs::weakly_canonical(root, ec);
+    if (ec) {
+        return Result<void>::err(ErrorCode::IO_ERROR,
+                                 "Cannot resolve backup directory " + root.string() +
+                                     ": " + ec.message());
+    }
+    const auto containedInRoot = [&](const fs::path& candidate) -> Result<fs::path> {
+        std::error_code ec2;
+        const fs::path canon = fs::weakly_canonical(candidate, ec2);
+        if (ec2) {
+            return Result<fs::path>::err(ErrorCode::INVALID_ARGUMENT,
+                                         "Backup manifest path is invalid: " +
+                                             candidate.string());
+        }
+        const fs::path rel = canon.lexically_relative(rootCanon);
+        if (rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+            return Result<fs::path>::err(
+                ErrorCode::OPERATION_REJECTED,
+                "Backup manifest path escapes the backup directory: " +
+                    candidate.string(),
+                "Refusing to read a backup path outside the backup root.");
+        }
+        return Result<fs::path>::ok(canon);
+    };
+
+    auto manifestPath = containedInRoot(root / "backup.json");
+    if (manifestPath.isError()) return Result<void>::err(manifestPath.error());
+    std::ifstream input(manifestPath.value().string());
     if (!input) {
         return Result<void>::err(ErrorCode::DEVICE_NOT_FOUND,
                                  "No backup manifest at " +
-                                     (root / "backup.json").string());
+                                     manifestPath.value().string());
     }
     nlohmann::json manifest = nlohmann::json::parse(input, nullptr, false);
     if (manifest.is_discarded() || !manifest.is_object()) {
@@ -1651,42 +1679,195 @@ Result<void> EvidenceDatabase::restoreFrom(const std::string& directory,
             return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
                                      "The backup manifest has an empty artifact path");
         }
-        const fs::path copy = root / relative;
-        auto digest = sha256OfFile(copy.string());
+        const fs::path rawCopy = fs::path(relative).is_absolute() ? fs::path(relative)
+                                                                  : (root / relative);
+        auto copyPath = containedInRoot(rawCopy);
+        if (copyPath.isError()) return Result<void>::err(copyPath.error());
+        auto digest = sha256OfFile(copyPath.value().string());
         if (digest.isError()) {
             return Result<void>::err(digest.error());
         }
         if (digest.value() != recorded) {
             return Result<void>::err(
                 ErrorCode::OPERATION_REJECTED,
-                "The backup artifact " + copy.string() +
+                "The backup artifact " + copyPath.value().string() +
                     " does not match the hash in the manifest");
         }
     }
 
-    const fs::path sourceDb = root / manifest.value("database", "ledgerase.db");
-    if (!fs::exists(sourceDb)) {
+    const std::string dbName = manifest.value("database", "ledgerase.db");
+    const fs::path rawSourceDb = fs::path(dbName).is_absolute() ? fs::path(dbName)
+                                                                : (root / dbName);
+    auto sourceDb = containedInRoot(rawSourceDb);
+    if (sourceDb.isError()) return Result<void>::err(sourceDb.error());
+    if (!fs::exists(sourceDb.value(), ec)) {
         return Result<void>::err(ErrorCode::DEVICE_NOT_FOUND,
                                  "The backup database is missing: " +
-                                     sourceDb.string());
+                                     sourceDb.value().string());
     }
-    if (fs::exists(targetPath) && !overwrite) {
+
+    // Validate backup DB before touching target: must be a valid SQLite DB,
+    // pass integrity_check, and have a compatible schema.
+    {
+        sqlite3* probe = nullptr;
+        const int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
+        if (sqlite3_open_v2(sourceDb.value().c_str(), &probe, flags, nullptr) != SQLITE_OK) {
+            const std::string msg = probe ? sqlite3_errmsg(probe) : "unknown error";
+            if (probe) sqlite3_close(probe);
+            return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
+                                     "The backup database is not a valid SQLite database: " +
+                                         msg);
+        }
+        sqlite3_stmt* rawStmt = nullptr;
+        if (sqlite3_prepare_v2(probe, "PRAGMA integrity_check;", -1, &rawStmt, nullptr) ==
+            SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) {
+                const std::string ok = columnText(st.get(), 0);
+                if (ok != "ok") {
+                    sqlite3_close(probe);
+                    return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                             "The backup database failed integrity_check: " +
+                                                 ok);
+                }
+            } else {
+                sqlite3_close(probe);
+                return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                         "The backup database integrity_check could not be read");
+            }
+        } else {
+            sqlite3_close(probe);
+            return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                     "The backup database integrity_check could not run");
+        }
+        int backupSchema = 0;
+        if (sqlite3_prepare_v2(probe, "PRAGMA user_version;", -1, &rawStmt, nullptr) ==
+            SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) {
+                backupSchema = static_cast<int>(columnInt(st.get(), 0));
+            }
+        }
+        sqlite3_close(probe);
+        if (backupSchema <= 0 || backupSchema > kCurrentSchemaVersion) {
+            return Result<void>::err(
+                ErrorCode::UNSUPPORTED_OPERATION,
+                "The backup database schema version " + std::to_string(backupSchema) +
+                    " is not supported by this build (supports 1-" +
+                    std::to_string(kCurrentSchemaVersion) + ")");
+        }
+    }
+
+    std::error_code targetEc;
+    const bool targetExists = fs::exists(targetPath, targetEc);
+    if (targetExists && !overwrite) {
         return Result<void>::err(
             ErrorCode::IO_ERROR,
             "Refusing to overwrite the existing database " + targetPath,
             "Use --force to replace it.");
     }
+
+    // Refuse restore into a live/active target. A live WAL DB cannot be safely
+    // replaced by file copy.
     int64_t preRestoreNext = 0;
-    {
-        auto pre = EvidenceDatabase::open(targetPath, false);
-        if (pre.ok()) {
-            (void)pre.value().initialize();
-            auto st = prepare(pre.value().pImpl_->db(), "SELECT next_value FROM evidence_id_counter WHERE id=1;");
-            if (st.ok() && sqlite3_step(st.value().get()) == SQLITE_ROW) preRestoreNext = columnInt(st.value().get(), 0);
+    if (targetExists) {
+        sqlite3* targetProbe = nullptr;
+        const int probeFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX;
+        const int probeRc = sqlite3_open_v2(targetPath.c_str(), &targetProbe, probeFlags, nullptr);
+        if (probeRc != SQLITE_OK) {
+            const std::string msg = targetProbe ? sqlite3_errmsg(targetProbe) : "unknown error";
+            if (targetProbe) sqlite3_close(targetProbe);
+            return Result<void>::err(ErrorCode::IO_ERROR,
+                                     "Cannot inspect target database before restore: " + msg);
         }
+        char* lockErr = nullptr;
+        const int lockRc = sqlite3_exec(targetProbe, "BEGIN EXCLUSIVE;", nullptr, nullptr, &lockErr);
+        if (lockRc != SQLITE_OK) {
+            std::string msg = lockErr ? lockErr : sqlite3_errmsg(targetProbe);
+            sqlite3_free(lockErr);
+            sqlite3_exec(targetProbe, "ROLLBACK;", nullptr, nullptr, nullptr);
+            sqlite3_close(targetProbe);
+            return Result<void>::err(
+                ErrorCode::OPERATION_REJECTED,
+                "The target evidence database is in use and cannot be restored safely: " + msg,
+                "Close other LEDGERASE processes using this database before restoring.");
+        }
+        sqlite3_stmt* rawStmt = nullptr;
+        if (sqlite3_prepare_v2(targetProbe, "SELECT next_value FROM evidence_id_counter WHERE id=1;",
+                               -1, &rawStmt, nullptr) == SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) preRestoreNext = columnInt(st.get(), 0);
+        }
+        sqlite3_exec(targetProbe, "ROLLBACK;", nullptr, nullptr, nullptr);
+        sqlite3_close(targetProbe);
+
+        // Reject if WAL/SHM indicate unfinished state and we could not prove exclusivity above?
+        // Exclusive lock succeeded, so no other writer. Still remove stale sidecars only
+        // as part of controlled replacement below.
     }
-    auto copied = copyFileAtomic(sourceDb.string(), targetPath, overwrite);
-    if (copied.isError()) return copied;
+
+    // Install using SQLite backup API into a fresh temp file, then atomic rename.
+    const fs::path target(targetPath);
+    const fs::path parent = target.parent_path().empty() ? fs::path(".") : target.parent_path();
+    if (!fs::exists(parent, ec)) {
+        fs::create_directories(parent, ec);
+        if (ec) {
+            return Result<void>::err(ErrorCode::IO_ERROR,
+                                     "Cannot create target directory " + parent.string() +
+                                         ": " + ec.message());
+        }
+        fs::permissions(parent, fs::perms::owner_all, fs::perm_options::replace, ec);
+    }
+    const fs::path tempTarget = parent / ("." + target.filename().string() + ".restore-" + randomSuffix());
+    std::error_code rmEc;
+    fs::remove(tempTarget, rmEc);
+
+    sqlite3* srcDb = nullptr;
+    sqlite3* dstDb = nullptr;
+    if (sqlite3_open_v2(sourceDb.value().c_str(), &srcDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+        const std::string msg = srcDb ? sqlite3_errmsg(srcDb) : "unknown error";
+        if (srcDb) sqlite3_close(srcDb);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot open backup database: " + msg);
+    }
+    if (sqlite3_open_v2(tempTarget.c_str(), &dstDb,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+        const std::string msg = dstDb ? sqlite3_errmsg(dstDb) : "unknown error";
+        sqlite3_close(srcDb);
+        if (dstDb) sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot create restore target: " + msg);
+    }
+    sqlite3_backup* backup = sqlite3_backup_init(dstDb, "main", srcDb, "main");
+    if (backup == nullptr) {
+        const std::string msg = sqlite3_errmsg(dstDb);
+        sqlite3_close(srcDb);
+        sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot start SQLite restore: " + msg);
+    }
+    int rc = sqlite3_backup_step(backup, -1);
+    (void)sqlite3_backup_finish(backup);
+    sqlite3_close(srcDb);
+    if (rc != SQLITE_DONE) {
+        sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "SQLite restore did not complete");
+    }
+    sqlite3_close(dstDb);
+    (void)::chmod(tempTarget.c_str(), S_IRUSR | S_IWUSR);
+
+    if (overwrite && targetExists) {
+        fs::remove(fs::path(targetPath + "-wal"), rmEc);
+        fs::remove(fs::path(targetPath + "-shm"), rmEc);
+    }
+    if (::rename(tempTarget.c_str(), targetPath.c_str()) != 0) {
+        const int saved = errno;
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR,
+                                 "Cannot install restored database " + targetPath + ": " +
+                                     std::strerror(saved));
+    }
+
     // Raise counter above manifest, restored data, and pre-restore DB to prevent ID reuse.
     auto opened = EvidenceDatabase::open(targetPath, false);
     if (opened.ok()) {
@@ -1752,7 +1933,7 @@ Result<EvidenceRecordRow> EvidenceDatabase::registerAndApprove(
             return Result<EvidenceRecordRow>::ok(row);
         }
     }
-    // allocate ID and insert - copy minimal from registerEvidence by delegating to registerEvidence? can't inside tx. 
+    // allocate ID and insert - copy minimal from registerEvidence by delegating to registerEvidence? can't inside tx.
     // Simpler: rollback and call registerEvidence then update in another tx is bad. Instead, call registerEvidence on temp: not possible.
     // Fallback: commit nothing and use registerEvidence then update in same connection with BEGIN IMMEDIATE; acceptable approximation.
     (void)transaction.commit();

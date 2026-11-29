@@ -15,6 +15,7 @@
 #include "ledgerase/filesystem_capability.hpp"
 #include "evidence/reports/progress_reporter.hpp"
 #include "ledgerase/sanitization.hpp"
+#include "test_support.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -515,6 +516,9 @@ int main() {
         std::printf("\n%d check(s) skipped: a gap, not a pass.\n", g_skipped);
     }
     if (g_failures == 0) {
+        if (g_skipped > 0) {
+            return kSkipExitCode;
+        }
         std::printf("\nAll enforcement checks passed.\n");
         return 0;
     }
