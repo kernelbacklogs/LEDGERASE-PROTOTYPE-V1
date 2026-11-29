@@ -67,6 +67,17 @@ target_include_directories(test_usb_support PRIVATE
 )
 add_test(NAME test_usb_support COMMAND test_usb_support)
 
+# Read-back accounting: full verification must use the supplied capacity rather
+# than fstat's st_size, cover a partial final sector, and distinguish a pattern
+# mismatch from an I/O failure or a short read. Uses /dev/zero and /dev/null,
+# never a storage device.
+add_executable(test_readback_verification test_readback_verification.cpp)
+target_link_libraries(test_readback_verification PRIVATE ledgerase-core)
+target_include_directories(test_readback_verification PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME test_readback_verification COMMAND test_readback_verification)
+
 # Safety properties that are easy to lose silently: the serial confirmation must
 # fail closed, a host overwrite must not under-wipe and report success, an
 # unknown NVMe namespace must not be targeted, an unestablished capability must
@@ -239,6 +250,16 @@ target_include_directories(test_device_readonly PRIVATE
     ${CMAKE_SOURCE_DIR}/include
 )
 add_test(NAME test_device_readonly COMMAND test_device_readonly)
+
+# RAID state: sysfs must establish "no RAID"; an undetermined state is a
+# blocking safety failure. Driven through a synthetic sysfs tree, so no real
+# block device is touched.
+add_executable(test_raid_status test_raid_status.cpp)
+target_link_libraries(test_raid_status PRIVATE ledgerase-core)
+target_include_directories(test_raid_status PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+add_test(NAME test_raid_status COMMAND test_raid_status)
 
 # A suite that could not run a check because the environment does not support
 # it exits with kSkipExitCode (see tests/test_support.hpp), and CTest is told

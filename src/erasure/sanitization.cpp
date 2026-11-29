@@ -11,6 +11,7 @@
 #include <functional>
 #include <utility>
 #include <algorithm>
+#include <limits>
 #include <sys/stat.h>
 #include <cstring>
 #include <fcntl.h>
@@ -833,6 +834,11 @@ Result<ReadBackReport> readBackVerifyEverySector(const std::string& devicePath,
             "Exhaustive read-back needs the target capacity to place any sector",
             "The target size could not be established, so nothing could be read.");
     }
+    if (capacityBytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        return Result<ReadBackReport>::err(
+            ErrorCode::INVALID_ARGUMENT,
+            "The target capacity is larger than this platform can address");
+    }
 
     const auto opened = platform::linux::openDevice(devicePath, true);
     if (opened.isError()) {
@@ -843,36 +849,47 @@ Result<ReadBackReport> readBackVerifyEverySector(const std::string& devicePath,
             "Exhaustive read-back needs read access to the whole target.");
     }
     const int fd = opened.value();
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-        platform::linux::closeDevice(fd);
-        return Result<ReadBackReport>::err(
-            ErrorCode::IO_ERROR, "Cannot determine the target size");
-    }
-    const uint64_t size = static_cast<uint64_t>(st.st_size);
-    const uint64_t totalSectors = size / blockSize;
+
+    // Capacity comes from the caller's platform query. st_size is zero for a
+    // block device, so using it here would read the wrong number of sectors.
+    const uint64_t totalSectors =
+        (capacityBytes + blockSize - 1) / blockSize;
 
     size_t checked = 0;
+    size_t readOk = 0;
     size_t matching = 0;
+    size_t mismatched = 0;
+    size_t failed = 0;
+    uint64_t bytesRead = 0;
+    std::string firstFailure;
     std::string firstMismatch;
     std::vector<uint8_t> buffer(blockSize);
 
     for (uint64_t sector = 0; sector < totalSectors; ++sector) {
-        if (::lseek(fd, static_cast<off_t>(sector * blockSize), SEEK_SET) == -1) {
-            if (firstMismatch.empty()) {
-                firstMismatch = "seek to sector " + std::to_string(sector) +
-                                " failed";
+        ++checked;
+        const uint64_t offset = sector * blockSize;
+        const size_t expected = static_cast<size_t>(
+            std::min<uint64_t>(blockSize, capacityBytes - offset));
+
+        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) ==
+            static_cast<off_t>(-1)) {
+            ++failed;
+            if (firstFailure.empty()) {
+                firstFailure = "seek to sector " + std::to_string(sector) +
+                               " failed: " + std::strerror(errno);
             }
-            ++checked;
             continue;
         }
+
         size_t got = 0;
-        while (got < blockSize) {
-            const ssize_t n = ::read(fd, buffer.data() + got, blockSize - got);
+        std::string readError;
+        while (got < expected) {
+            const ssize_t n = ::read(fd, buffer.data() + got, expected - got);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
+                readError = std::strerror(errno);
                 break;
             }
             if (n == 0) {
@@ -880,22 +897,33 @@ Result<ReadBackReport> readBackVerifyEverySector(const std::string& devicePath,
             }
             got += static_cast<size_t>(n);
         }
-        if (got < blockSize) {
-            ++checked;
-            if (firstMismatch.empty()) {
-                firstMismatch = "short read at sector " + std::to_string(sector);
+        if (got != expected) {
+            ++failed;
+            if (firstFailure.empty()) {
+                firstFailure = "short read at sector " + std::to_string(sector) +
+                               " (" + std::to_string(got) + " of " +
+                               std::to_string(expected) + " bytes";
+                if (!readError.empty()) {
+                    firstFailure += ": " + readError;
+                }
+                firstFailure += ")";
             }
             continue;
         }
-        ++checked;
+
+        ++readOk;
+        bytesRead += expected;
         const bool clean = std::all_of(
-            buffer.begin(), buffer.end(),
+            buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(expected),
             [](uint8_t b) { return b == kOverwritePatternByte; });
         if (clean) {
             ++matching;
-        } else if (firstMismatch.empty()) {
-            firstMismatch = "sector " + std::to_string(sector) +
-                            " does not hold the overwrite pattern";
+        } else {
+            ++mismatched;
+            if (firstMismatch.empty()) {
+                firstMismatch = "sector " + std::to_string(sector) +
+                                " does not hold the overwrite pattern";
+            }
         }
 
         if (ProgressReporter* reporter = activeProgressReporter()) {
@@ -910,28 +938,45 @@ Result<ReadBackReport> readBackVerifyEverySector(const std::string& devicePath,
     ::close(fd);
 
     report.samplesChecked = checked;
+    report.samplesRead = readOk;
     report.samplesMatching = matching;
-    report.coveredFraction = size > 0 ? 1.0 : 0.0;
-    report.passed = checked > 0 && matching == checked;
+    report.samplesMismatched = mismatched;
+    report.samplesFailed = failed;
+    report.bytesRead = bytesRead;
+    report.coveredFraction =
+        std::min(1.0, static_cast<double>(bytesRead) /
+                          static_cast<double>(capacityBytes));
+    report.passed = checked == totalSectors && readOk == totalSectors &&
+                    failed == 0 && mismatched == 0 && totalSectors > 0;
 
-    if (checked == 0) {
-        report.detail = "No sector could be read, so the target could not be "
-                        "checked by any means.";
-    } else if (report.passed) {
-        std::ostringstream out;
-        out << "Every one of the " << checked
-            << " sectors in the target holds the overwrite pattern. The whole "
-            << formatBytes(size) << " of the target was read, so this is an "
-            << "exhaustive check of the host-visible address space and not a "
-            << "sample.";
-        report.detail = out.str();
-    } else {
-        std::ostringstream out;
-        out << (checked - matching) << " of " << checked
+    std::ostringstream out;
+    if (failed > 0) {
+        out << failed << " of " << checked
+            << " sectors could not be read";
+        if (mismatched > 0) {
+            out << "; " << mismatched << " read sector"
+                << (mismatched == 1 ? "" : "s")
+                << " did not hold the overwrite pattern";
+        }
+        if (!firstFailure.empty()) {
+            out << ". First failure: " << firstFailure;
+        }
+        if (!firstMismatch.empty()) {
+            out << ". First discrepancy: " << firstMismatch;
+        }
+        out << ". The exhaustive read-back is incomplete.";
+    } else if (mismatched > 0) {
+        out << mismatched << " of " << checked
             << " sectors do not hold the overwrite pattern. First discrepancy: "
             << firstMismatch << ". Every sector was read.";
-        report.detail = out.str();
+    } else {
+        out << "Every one of the " << checked
+            << " sectors in the target holds the overwrite pattern. The whole "
+            << formatBytes(bytesRead) << " of the target was read, so this is an "
+            << "exhaustive check of the host-visible address space and not a "
+            << "sample.";
     }
+    report.detail = out.str();
 
     report.limitations.add(LimitationId::HOST_SCOPE_ONLY);
     report.limitations.add(LimitationId::SELF_VERIFIED);
@@ -971,6 +1016,11 @@ Result<ReadBackReport> readBackVerifyOverwrite(const std::string& devicePath,
             "Read-back verification needs the device capacity to place samples",
             "The device size could not be established, so no sample could be chosen");
     }
+    if (capacityBytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        return Result<ReadBackReport>::err(
+            ErrorCode::INVALID_ARGUMENT,
+            "The device capacity is larger than this platform can address");
+    }
 
     report.attempted = true;
 
@@ -986,7 +1036,8 @@ Result<ReadBackReport> readBackVerifyOverwrite(const std::string& devicePath,
             "sufficient privileges, or record the verification as inconclusive.");
     }
 
-    const uint64_t totalSectors = capacityBytes / blockSize;
+    const uint64_t totalSectors =
+        (capacityBytes + blockSize - 1) / blockSize;
     if (totalSectors == 0) {
         ::close(fd);
         return Result<ReadBackReport>::err(
@@ -995,16 +1046,24 @@ Result<ReadBackReport> readBackVerifyOverwrite(const std::string& devicePath,
             "No sector can be sampled");
     }
 
-    const size_t wanted = std::min<size_t>(samples, static_cast<size_t>(totalSectors));
+    const size_t wanted = static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(samples), totalSectors));
     // One sector per sample. Sized from the device's own logical block size
     // rather than a constant, so a 4K-sector device is read correctly.
     std::vector<uint8_t> buffer(blockSize);
 
     size_t matching = 0;
     size_t checked = 0;
+    size_t readOk = 0;
+    size_t mismatched = 0;
+    size_t failed = 0;
+    uint64_t bytesRead = 0;
+    std::string firstFailure;
     std::string firstMismatch;
+    ProgressReporter* reporter = activeProgressReporter();
 
     for (size_t i = 0; i < wanted; ++i) {
+        ++checked;
         // Evenly spaced across the whole device, including the first and last
         // sector, so a device that only wrote part of itself is likely to be
         // caught.
@@ -1012,95 +1071,137 @@ Result<ReadBackReport> readBackVerifyOverwrite(const std::string& devicePath,
             (wanted == 1) ? 0
                           : (totalSectors - 1) * static_cast<uint64_t>(i) /
                                 static_cast<uint64_t>(wanted - 1);
-        const off_t offset = static_cast<off_t>(sector * blockSize);
+        const uint64_t offsetBytes = sector * blockSize;
+        const size_t expected = static_cast<size_t>(
+            std::min<uint64_t>(blockSize, capacityBytes - offsetBytes));
 
-        if (::lseek(fd, offset, SEEK_SET) == static_cast<off_t>(-1)) {
-            if (firstMismatch.empty()) {
-                firstMismatch = "seek to sector " + std::to_string(sector) + " failed";
+        if (::lseek(fd, static_cast<off_t>(offsetBytes), SEEK_SET) ==
+            static_cast<off_t>(-1)) {
+            ++failed;
+            if (firstFailure.empty()) {
+                firstFailure = "seek to sector " + std::to_string(sector) +
+                               " failed: " + std::strerror(errno);
+            }
+            if (reporter != nullptr) {
+                reporter->onProgress(ProgressPhase::VERIFY, checked, wanted, 1, 1,
+                                     checked, static_cast<unsigned>(wanted));
             }
             continue;
         }
 
         std::memset(buffer.data(), 0xFF, buffer.size());
-        ssize_t got = 0;
-        while (static_cast<size_t>(got) < buffer.size()) {
-            const ssize_t n = ::read(fd, buffer.data() + got, buffer.size() - got);
+        size_t got = 0;
+        std::string readError;
+        while (got < expected) {
+            const ssize_t n = ::read(fd, buffer.data() + got, expected - got);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                readError = std::strerror(errno);
                 break;
             }
             if (n == 0) break;
-            got += n;
+            got += static_cast<size_t>(n);
         }
 
-        if (static_cast<size_t>(got) != buffer.size()) {
-            ++checked;
-            if (firstMismatch.empty()) {
-                firstMismatch = "short read at sector " + std::to_string(sector);
+        if (got != expected) {
+            ++failed;
+            if (firstFailure.empty()) {
+                firstFailure = "short read at sector " + std::to_string(sector) +
+                               " (" + std::to_string(got) + " of " +
+                               std::to_string(expected) + " bytes";
+                if (!readError.empty()) {
+                    firstFailure += ": " + readError;
+                }
+                firstFailure += ")";
+            }
+            if (reporter != nullptr) {
+                reporter->onProgress(ProgressPhase::VERIFY, checked, wanted, 1, 1,
+                                     checked, static_cast<unsigned>(wanted));
             }
             continue;
         }
 
-        ++checked;
-        if (ProgressReporter* reporter = activeProgressReporter()) {
+        ++readOk;
+        bytesRead += expected;
+        if (reporter != nullptr) {
             reporter->onProgress(ProgressPhase::VERIFY, checked, wanted, 1, 1,
                                  checked, static_cast<unsigned>(wanted));
         }
         const bool allPattern = std::all_of(
-            buffer.begin(), buffer.end(),
+            buffer.begin(),
+            buffer.begin() + static_cast<std::ptrdiff_t>(expected),
             [](uint8_t b) { return b == kOverwritePatternByte; });
         if (allPattern) {
             ++matching;
-        } else if (firstMismatch.empty()) {
-            firstMismatch = "sector " + std::to_string(sector) +
-                            " does not hold the overwrite pattern";
+        } else {
+            ++mismatched;
+            if (firstMismatch.empty()) {
+                firstMismatch = "sector " + std::to_string(sector) +
+                                " does not hold the overwrite pattern";
+            }
         }
     }
 
     ::close(fd);
 
     report.samplesChecked = checked;
+    report.samplesRead = readOk;
     report.samplesMatching = matching;
+    report.samplesMismatched = mismatched;
+    report.samplesFailed = failed;
+    report.bytesRead = bytesRead;
     report.coveredFraction =
-        capacityBytes > 0
-            ? static_cast<double>(matching) * static_cast<double>(blockSize) /
-                  static_cast<double>(capacityBytes)
-            : 0.0;
-    report.passed = checked > 0 && matching == checked;
+        std::min(1.0, static_cast<double>(bytesRead) /
+                          static_cast<double>(capacityBytes));
+    report.passed = checked == wanted && readOk == wanted && failed == 0 &&
+                    mismatched == 0 && wanted > 0;
 
-    if (checked == 0) {
-        report.detail =
-            "No sector could be read back, so the overwrite could not be confirmed "
-            "by any means.";
-    } else if (report.passed) {
+    std::ostringstream out;
+    if (failed > 0) {
+        out << failed << " of " << checked
+            << " requested sample" << (checked == 1 ? "" : "s")
+            << " could not be read";
+        if (mismatched > 0) {
+            out << "; " << mismatched << " read sample"
+                << (mismatched == 1 ? "" : "s")
+                << " did not hold the overwrite pattern";
+        }
+        if (!firstFailure.empty()) {
+            out << ". First failure: " << firstFailure;
+        }
+        if (!firstMismatch.empty()) {
+            out << ". First discrepancy: " << firstMismatch;
+        }
+        out << ". The sample is incomplete, so it is not a PASS.";
+    } else if (mismatched > 0) {
+        out << mismatched << " of " << checked << " sampled sector"
+            << (checked == 1 ? "" : "s")
+            << (mismatched == 1 ? " does" : " do")
+            << " not hold the overwrite pattern. First discrepancy: "
+            << firstMismatch
+            << ". Either the write did not reach every part of the device, or "
+               "the device is not reporting the media it actually wrote.";
+    } else {
         // The coverage figure matters as much as the result: 64 clean samples out
         // of a terabyte is a much weaker statement than 64 out of a floppy, and
         // rounding it to a whole percent would print both as "0%".
         std::ostringstream percent;
         percent << std::fixed << std::setprecision(4)
                 << report.coveredFraction * 100.0 << "%";
-        report.detail =
-            "All " + std::to_string(checked) +
-            " sampled sectors hold the overwrite pattern. The samples were spread "
-            "evenly across the device and covered " +
-            formatBytes(matching * static_cast<uint64_t>(blockSize)) + " of " +
-            formatBytes(capacityBytes) + " (" + percent.str() + " of the device).";
-    } else {
-        const std::size_t mismatched = checked - matching;
-        report.detail =
-            std::to_string(mismatched) + " of " + std::to_string(checked) +
-            " sampled sector" + (checked == 1 ? "" : "s") +
-            (mismatched == 1 ? " does" : " do") +
-            " not hold the overwrite pattern. First discrepancy: " +
-            firstMismatch +
-            ". Either the write did not reach every part of the device, or the "
-            "device is not reporting the media it actually wrote.";
+        out << "All " << checked
+            << " sampled sectors hold the overwrite pattern. The samples were "
+               "spread evenly across the device and covered "
+            << formatBytes(bytesRead) << " of " << formatBytes(capacityBytes)
+            << " (" << percent.str() << " of the device).";
     }
+    report.detail = out.str();
 
     report.limitations.add(LimitationId::HOST_SCOPE_ONLY);
     report.limitations.add(LimitationId::SAMPLED_READBACK);
-    report.limitations.add(LimitationId::SAMPLED_READBACK);
     report.limitations.add(LimitationId::SELF_VERIFIED);
+    if (!report.passed) {
+        report.limitations.add(LimitationId::VERIFICATION_FAILED);
+    }
 
     return Result<ReadBackReport>::ok(std::move(report));
 }

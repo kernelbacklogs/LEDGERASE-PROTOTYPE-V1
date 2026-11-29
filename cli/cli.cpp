@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -28,9 +29,66 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 
 namespace ledgerase {
 namespace {
+
+size_t optionEditDistance(const std::string& a, const std::string& b) {
+    const size_t n = a.size();
+    const size_t m = b.size();
+    std::vector<size_t> prev(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j) prev[j] = j;
+    for (size_t i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= m; ++j) {
+            const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m];
+}
+
+std::string nearestOption(const std::string& arg) {
+    static const std::vector<std::string> known = {
+        "--all-copies","--apply","--assurance","--authorization","--authorization-basis",
+        "--authorized-by","--chunk-size","--copies-not-addressed","--date","--db",
+        "--description","--dry-run","--erase-method","--evidence","--exclude",
+        "--expect-name","--expect-serial","--fetch","--follow-symlinks","--force",
+        "--format","--from","--help","-h","--identity-confirmed","--images","--include",
+        "--independent-verification","--json","--leaving-org-control","--limit",
+        "--max-recovered-bytes","--method","--minimum-score","--model","--no-interactive",
+        "--no-progress","--no-residual-search","--operation","--output","--output-dir",
+        "--overwrite-passes","--page","--passes","--probes","--public-key","--query",
+        "--recursive","-r","--residual-search-skip-reason","--residual-search-target",
+        "--retain-until","--retention","--reuse-media","--scope-note","--search-limit",
+        "--security-categorization","--select","--sign","--simulation","--sort","--status",
+        "--target-type","--to","--verbose","--verify","--verifier","--version","-v"
+    };
+    std::string best;
+    size_t bestDist = std::numeric_limits<size_t>::max();
+    for (const auto& k : known) {
+        const size_t d = optionEditDistance(arg, k);
+        if (d < bestDist) {
+            bestDist = d;
+            best = k;
+        }
+    }
+    if (bestDist <= 3) return best;
+    return {};
+}
+
+[[noreturn]] void unknownOption(const std::string& arg) {
+    std::cerr << "ERROR [2]: Unknown option: " << arg << "\n";
+    const std::string suggestion = nearestOption(arg);
+    if (!suggestion.empty()) {
+        std::cerr << "Recommended action: Did you mean " << suggestion << "?\n";
+    } else {
+        std::cerr << "Recommended action: Run 'ledgerase-cli --help' to see valid options.\n";
+    }
+    std::exit(2);
+}
 
 // Makes sure the directory an evidence document will be written into exists, and
 // is private if this run is the one that created it.
@@ -272,7 +330,11 @@ EvidenceRegistration registrationFromSanitization(const EvidenceBundle& bundle,
     registration.record.targetType = mediaTypeToString(bundle.device.mediaType);
     registration.record.deviceModel = bundle.device.model;
     registration.record.status =
-        bundle.execution.state == JobState::COMPLETED ? "SUCCESS" : "FAILED";
+        bundle.execution.state == JobState::COMPLETED &&
+                (bundle.validation.result == ValidationResult::ACCEPTED ||
+                 bundle.validation.result == ValidationResult::ACCEPTED_WITH_LIMITATIONS)
+            ? "SUCCESS"
+            : "FAILURE";
     registration.record.createdAt = bundle.generatedAt;
     registration.record.bundlePath = path;
     registration.record.bundleSha256 = sha256;
@@ -327,7 +389,7 @@ EvidenceRegistration registrationFromErase(const EraseEvidenceBundle& bundle,
     registration.record.target = bundle.targetPath;
     registration.record.targetType = bundle.targetKind;
     registration.record.status =
-        (bundle.filesFailed > 0 || bundle.filesRefused > 0) ? "FAILED" : "SUCCESS";
+        (bundle.filesFailed > 0 || bundle.filesRefused > 0) ? "FAILURE" : "SUCCESS";
     registration.record.createdAt = bundle.generatedAt;
     registration.record.bundlePath = path;
     registration.record.bundleSha256 = sha256;
@@ -381,21 +443,6 @@ EvidenceRegistration registrationFromCarve(const CarveEvidenceBundle& bundle,
     return registration;
 }
 
-Result<EvidenceRecordRow> indexEvidence(const std::string& configuredPath,
-                                        const EvidenceRegistration& registration) {
-    const std::string path =
-        configuredPath.empty() ? defaultDatabasePath() : configuredPath;
-    auto opened = EvidenceDatabase::open(path, true);
-    if (opened.isError()) {
-        return Result<EvidenceRecordRow>::err(opened.error());
-    }
-    auto initialised = opened.value().initialize();
-    if (initialised.isError()) {
-        return Result<EvidenceRecordRow>::err(initialised.error());
-    }
-    return opened.value().registerEvidence(registration);
-}
-
 void reportIndexResult(const Result<EvidenceRecordRow>& indexed) {
     if (indexed.isError()) {
         std::cout << "\nWarning: the bundle was written, but the evidence index "
@@ -444,6 +491,14 @@ bool commandTakesJobId(const std::string& command) {
 bool commandTakesTarget(const std::string& command) {
     return command == "sanitize" || command == "plan" ||
            command == "capabilities" || command == "inspect";
+}
+
+// Only the command that can actually overwrite the target gets the destructive
+// banner. inspect, capabilities and plan take the same positional argument but
+// never write to it; announcing "WILL BE OVERWRITTEN" on them trained operators
+// to ignore the one warning that matters.
+bool commandCanWriteTarget(const std::string& command) {
+    return command == "sanitize";
 }
 
 // The schema of an evidence bundle on disk, or an empty string when the file
@@ -1337,6 +1392,8 @@ int CliApplication::run(int argc, char* argv[]) {
             options.attestIndependentVerification = true;
         } else if (arg == "--identity-confirmed") {
             options.attestIdentityConfirmed = true;
+        } else if (arg == "--verifier" && i + 1 < argc) {
+            options.verifierName = argv[++i];
         } else if (arg == "--overwrite-passes" && i + 1 < argc) {
             const std::string val = argv[++i];
             char* end = nullptr;
@@ -1403,7 +1460,9 @@ int CliApplication::run(int argc, char* argv[]) {
             }
         } else if (arg == "--no-interactive") {
             options.noInteractive = true;
-        } else if (arg[0] != '-') {
+        } else if (arg[0] == '-') {
+            unknownOption(arg);
+        } else {
             const bool wantsJob = commandTakesJobId(options.command);
             if (options.command == "evidence") {
                 options.evidenceArgs.push_back(arg);
@@ -1437,17 +1496,20 @@ int CliApplication::run(int argc, char* argv[]) {
     }
 
 
-    // Announce the mode on every command that acts on a sanitization target, so
-    // output can never be mistaken for something it is not.
+    // Announce the mode on the command that can actually overwrite the target,
+    // so output can never be mistaken for something it is not. The read-only
+    // target commands (inspect, capabilities, plan) do not print it: a banner
+    // claiming an overwrite on a command that does no such thing makes the
+    // warning on `sanitize` easy to ignore.
     //
-    // Two things had to be right here. The banner is keyed on "does this command
-    // take a target", not on "was a path given" - `verify-log <file>` takes a
-    // path too, and announcing a disk image would be nonsense. And the real-mode
-    // banner is keyed on "is this a real sanitizable target", not on "does the
-    // path start with /dev/": a disk image IS destructively overwritten, and
-    // under the old test it produced no banner at all, so the one case that is
-    // neither hardware nor a simulation was the quietest.
-    if (commandTakesTarget(options.command)) {
+    // Two things had to be right here. The banner is keyed on "could this
+    // command write to a target", not on "was a path given" - `verify-log
+    // <file>` takes a path too, and announcing a disk image would be nonsense.
+    // And the real-mode banner is keyed on "is this a real sanitizable target",
+    // not on "does the path start with /dev/": a disk image IS destructively
+    // overwritten, and under the old test it produced no banner at all, so the
+    // one case that is neither hardware nor a simulation was the quietest.
+    if (commandTakesTarget(options.command) && commandCanWriteTarget(options.command)) {
         if (pImpl_->simulationMode) {
             std::cout << "*** SIMULATION MODE - MOCK DEVICES, NO REAL TARGET IS TOUCHED ***\n";
         } else if (!options.devicePath.empty()) {
@@ -1638,7 +1700,7 @@ void CliApplication::printUsage() {
     std::cout << "                            operation, target, model or job ID.\n";
     std::cout << "  --operation <name>       evidence search: drive-erasure,\n";
     std::cout << "                            file-erasure, folder-erasure or carving.\n";
-    std::cout << "  --status <status>        evidence search: SUCCESS or FAILED.\n";
+    std::cout << "  --status <status>        evidence search: SUCCESS, FAILURE, PARTIAL_SUCCESS (FAILED is accepted as FAILURE).\n";
     std::cout << "  --model <text>           evidence search: device model.\n";
     std::cout << "  --date <YYYY-MM-DD>      evidence search: one day.\n";
     std::cout << "  --from <YYYY-MM-DD>      evidence search: earliest day.\n";
@@ -1881,6 +1943,23 @@ Result<void> CliApplication::eraseFileOrFolder(const CliOptions& options) {
             "Not a regular file: " + options.devicePath,
             "A block device, directory or device node is a different operation: "
             "use 'sanitize' for a device and 'erase-folder' for a directory.");
+    }
+
+    // A single file needs its own dry-run path. The folder path below cannot
+    // stand in for it, and reaching confirmation or the eraser here would make
+    // --dry-run destructive.
+    if (!folder && options.dryRun) {
+        std::cout << "*** DRY RUN - nothing was written ***\n";
+        std::cout << "  File:      " << options.devicePath << "\n";
+        std::cout << "  Size:      " << properties.sizeBytes << " bytes\n";
+        std::cout << "  Method:    "
+                  << eraseMethodToString(eraseMethodFromString(options.eraseMethod))
+                  << "\n";
+        std::cout << "  Passes:    " << options.erasePasses << "\n";
+        std::cout << "  Probes:    " << options.probeCount << "\n";
+        std::cout << "  Would erase this file and remove its directory entry.\n";
+        std::cout << "  No file was opened for writing and nothing was removed.\n";
+        return Result<void>::success();
     }
 
     EraseOptions eraseOptions;
@@ -2263,10 +2342,10 @@ Result<void> CliApplication::eraseFileOrFolder(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(evidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromErase(bundle.value(), evidencePath, digest.value(),
-                                      options.description)));
+            const std::string st = (bundle.value().filesFailed > 0 || bundle.value().filesRefused > 0) ? "FAILURE" : "SUCCESS";
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) { (void)opened.value().initialize(); reportIndexResult(opened.value().registerAndApprove(registrationFromErase(bundle.value(), evidencePath, digest.value(), options.description), st, st=="SUCCESS"?"APPROVED":"DENIED", st=="SUCCESS"?"":"Erase had failures or refusals")); }
+            else reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
         }
     }
 
@@ -2555,10 +2634,9 @@ Result<void> CliApplication::carve(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(carveEvidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromCarve(carveBundle.value(), carveEvidencePath,
-                                      digest.value(), options.description)));
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) { (void)opened.value().initialize(); reportIndexResult(opened.value().registerAndApprove(registrationFromCarve(carveBundle.value(), carveEvidencePath, digest.value(), options.description), "SUCCESS", "APPROVED", "")); }
+            else reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
         }
     }
 
@@ -3143,9 +3221,12 @@ Result<void> CliApplication::createPlan(const CliOptions& options) {
     // pass count is not an input to method selection and so is not seen by
     // plan().
     SanitizationPlanner::applyOverwritePassCount(plan, options.overwritePassCount);
-    plan.verifyDepth = options.verifyDepth == "full"
-                           ? SanitizationPlan::VerifyDepth::FULL
-                           : SanitizationPlan::VerifyDepth::SAMPLED;
+    // Regenerates the verification steps with the chosen depth; assigning the
+    // field alone leaves the plan text describing the default sampled read-back.
+    pImpl_->planner.applyVerifyDepth(
+        plan, options.verifyDepth == "full"
+                  ? SanitizationPlan::VerifyDepth::FULL
+                  : SanitizationPlan::VerifyDepth::SAMPLED);
 
 
     auto reportResult = pImpl_->planner.generatePlanReport(plan, options.verbose);
@@ -3278,9 +3359,12 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
     // `sanitize --verify full` silently verified with the 64-sector sample: the
     // flag was accepted, the plan command showed it, and the run that actually
     // destroyed the media did not use it.
-    plan.verifyDepth = options.verifyDepth == "full"
-                           ? SanitizationPlan::VerifyDepth::FULL
-                           : SanitizationPlan::VerifyDepth::SAMPLED;
+    // Regenerates the verification steps with the chosen depth; assigning the
+    // field alone leaves the plan text describing the default sampled read-back.
+    pImpl_->planner.applyVerifyDepth(
+        plan, options.verifyDepth == "full"
+                  ? SanitizationPlan::VerifyDepth::FULL
+                  : SanitizationPlan::VerifyDepth::SAMPLED);
     // The plan-dependent safety checks, added to the report that is already in
     // hand. Until now the method-support check and the capability limitations
     // were implemented and called from nowhere, so a run that reached this point
@@ -3526,10 +3610,19 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(evidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromSanitization(evidence, evidencePath, digest.value(),
-                                             options.description)));
+            const std::string st = (evidence.validation.result == ValidationResult::ACCEPTED ||
+                                    evidence.validation.result == ValidationResult::ACCEPTED_WITH_LIMITATIONS) ? "SUCCESS" :
+                                   (evidence.validation.result == ValidationResult::INCONCLUSIVE ? "PARTIAL_SUCCESS" : "FAILURE");
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) {
+                (void)opened.value().initialize();
+                reportIndexResult(opened.value().registerAndApprove(
+                    registrationFromSanitization(evidence, evidencePath, digest.value(), options.description),
+                    st, st=="SUCCESS"?"APPROVED":(st=="PARTIAL_SUCCESS"?"APPROVED":"DENIED"),
+                    evidence.validation.reasoning));
+            } else {
+                reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
+            }
         }
     }
 
@@ -3572,6 +3665,23 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
                 ? std::string("Sanitization ended in state ") +
                       jobStateToString(finalStatus.state)
                 : finalStatus.errorMessage);
+    }
+
+    // Completion is not acceptance. A verification FAIL or an inconclusive
+    // validation is still a job whose result must not be reported to a script as
+    // success: the execution finished, but the outcome was rejected.
+    if (evidence.validation.result == ValidationResult::REJECTED ||
+        evidence.validation.result == ValidationResult::INCONCLUSIVE) {
+        std::string reason =
+            "Sanitization completed but validation was " +
+            validationToString(evidence.validation.result);
+        if (!evidence.validation.reasoning.empty()) {
+            reason += ": " + evidence.validation.reasoning;
+        }
+        return Result<void>::err(
+            ErrorCode::VALIDATION_FAILED, reason,
+            "Do not treat this job as a successful sanitization. Inspect the "
+            "recorded verification and validation reasoning.");
     }
 
     return Result<void>::success();
@@ -3629,14 +3739,43 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
         plan.limitations.addText(limitation);
     }
 
-    VerificationEngine engine;
-    auto verification = engine.verify(plan, bundle.value().execution, nullptr);
-    if (verification.isError()) {
-        return Result<void>::err(verification.error());
+    // The bundle is the system of record. Re-running verification against the
+    // live target would read whatever medium is at that path now, which need not
+    // be the one that was sanitized: the device may be unplugged, reattached,
+    // or replaced. A host-overwrite read-back is therefore never re-executed
+    // here. The recorded result is shown, and old bundles without one are
+    // inconclusive rather than guessed.
+    VerificationReport verification = bundle.value().verification;
+    const bool fromRecord = !verification.evidence.empty();
+    if (!fromRecord) {
+        if (plan.selectedMethod == SanitizationMethod::OVERWRITE_HOST) {
+            verification.jobId = plan.jobId;
+            verification.timestamp = std::chrono::system_clock::now();
+            verification.result = VerificationResult::INCONCLUSIVE;
+            verification.evidence.push_back({
+                "host_read_back",
+                "Recorded read-back result",
+                false,
+                "This bundle contains no recorded read-back result, and live "
+                "media was not read because the path may no longer refer to the "
+                "sanitized target.",
+                {LimitationId::NO_VERIFICATION}
+            });
+            verification.scope.push_back(
+                "No read-back result was recorded; live media was not read");
+            verification.limitations.add(LimitationId::NO_VERIFICATION);
+        } else {
+            VerificationEngine engine;
+            auto derived = engine.verify(plan, bundle.value().execution, nullptr);
+            if (derived.isError()) {
+                return Result<void>::err(derived.error());
+            }
+            verification = derived.value();
+        }
     }
 
     if (options.jsonOutput) {
-        nlohmann::json j = verification.value();
+        nlohmann::json j = verification;
         std::cout << j.dump(2) << "\n";
         return Result<void>::success();
     }
@@ -3644,8 +3783,8 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
     std::cout << "Job:            " << bundle.value().jobId << "\n";
     std::cout << "Certificate:    " << bundle.value().certificateId << "\n";
     std::cout << "Canonical hash: " << bundle.value().canonicalHash.substr(0, 16) << "...\n";
-    std::cout << "Verification:   " << verificationToString(verification.value().result) << "\n";
-    for (const auto& item : verification.value().evidence) {
+    std::cout << "Verification:   " << verificationToString(verification.result) << "\n";
+    for (const auto& item : verification.evidence) {
         std::cout << "\n  Evidence item\n";
         std::cout << "    Method:       " << item.method << "\n";
         std::cout << "    Description:  " << item.description << "\n";
@@ -3655,29 +3794,27 @@ Result<void> CliApplication::verifyJob(const CliOptions& options) {
             std::cout << "    Limitation:   " << limitation << "\n";
         }
     }
-    if (!verification.value().scope.empty()) {
+    if (!verification.scope.empty()) {
         std::cout << "\n  Scope\n";
-        for (const auto& line : verification.value().scope) {
+        for (const auto& line : verification.scope) {
             std::cout << "    - " << line << "\n";
         }
     }
-    for (const auto& limitation : verification.value().limitations) {
+    for (const auto& limitation : verification.limitations) {
         std::cout << "  Limitation: " << limitation << "\n";
     }
 
-    // What was actually recorded, so the re-derivation above can be compared
-    // against the original rather than replacing it silently.
-    const auto& recorded = bundle.value().verification;
-    if (recorded.result != verification.value().result) {
-        std::cout << "\n  NOTE: the bundle recorded "
-                  << verificationToString(recorded.result)
-                  << " at the time of the sanitization. The result above is\n"
-                     "        re-derived from the recorded plan and execution. Both\n"
-                     "        are shown because neither supersedes the other.";
+    if (fromRecord) {
+        std::cout << "\nNote: this is the verification recorded in the bundle. It was\n"
+                     "      not re-run against the device, because the path may no\n"
+                     "      longer refer to the sanitized target. It is not\n"
+                     "      independent verification and cannot establish that the\n"
+                     "      recorded events occurred.\n";
+    } else {
+        std::cout << "\nNote: this verification was re-derived from the recorded\n"
+                     "      execution because the bundle contained no verification\n"
+                     "      items. It is not independent verification.\n";
     }
-    std::cout << "\nNote: this verification was produced by the same tool that ran the\n"
-                 "sanitization, from the record it wrote. It is not independent\n"
-                 "verification and cannot establish that the recorded events occurred.\n";
     return Result<void>::success();
 }
 
@@ -3810,8 +3947,25 @@ Result<void> CliApplication::showReport(const CliOptions& options) {
     if (text.isError()) {
         return Result<void>::err(text.error());
     }
-    std::cout << text.value() << "\n"
-              << "Evidence canonical hash: " << hash << "\n";
+    if (options.outputFile.empty()) {
+        std::cout << text.value() << "\n"
+                  << "Evidence canonical hash: " << hash << "\n";
+    } else {
+        std::ofstream out(options.outputFile, std::ios::trunc);
+        if (!out) {
+            return Result<void>::err(
+                ErrorCode::IO_ERROR,
+                "Cannot open " + options.outputFile + " for writing: " +
+                    std::strerror(errno));
+        }
+        out << text.value() << "\nEvidence canonical hash: " << hash << "\n";
+        if (!out) {
+            return Result<void>::err(
+                ErrorCode::IO_ERROR,
+                "Failed to write " + options.outputFile);
+        }
+        std::cout << "Report written to " << options.outputFile << "\n";
+    }
     return Result<void>::success();
 }
 
@@ -4080,11 +4234,38 @@ namespace {
 
 constexpr int kDefaultPageSize = 10;
 
+std::string otherDefaultDatabasePath(const std::string& current) {
+    std::error_code ec;
+    const std::filesystem::path cur = std::filesystem::weakly_canonical(std::filesystem::path(current), ec);
+    const std::string curS = ec ? std::filesystem::absolute(std::filesystem::path(current), ec).string() : cur.string();
+    std::vector<std::string> candidates;
+    candidates.push_back("/var/lib/ledgerase/ledgerase.db");
+    if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0]) candidates.push_back(std::string(xdg)+"/ledgerase/ledgerase.db");
+    if (const char* home = std::getenv("HOME"); home && home[0]) candidates.push_back(std::string(home)+"/.local/state/ledgerase/ledgerase.db");
+    for (const auto& c : candidates) {
+        std::error_code ec2;
+        std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(c), ec2);
+        std::string ps = ec2 ? std::filesystem::absolute(std::filesystem::path(c), ec2).string() : p.string();
+        if (ps == curS) continue;
+        if (std::filesystem::exists(c, ec2)) return c;
+    }
+    return {};
+}
+
 Result<EvidenceDatabase> openIndex(const CliOptions& options, bool create) {
     const std::string path =
         options.databasePath.empty() ? defaultDatabasePath() : options.databasePath;
     auto opened = EvidenceDatabase::open(path, create);
     if (opened.isError()) {
+        if (!create && options.databasePath.empty() && opened.error().code() == ErrorCode::DEVICE_NOT_FOUND) {
+            const std::string other = otherDefaultDatabasePath(path);
+            if (!other.empty()) {
+                return Result<EvidenceDatabase>::err(ErrorCode::DEVICE_NOT_FOUND,
+                    "No evidence database at " + path,
+                    "Another evidence database exists at " + other + ". Use --db " + other +
+                    " to query it, or 'ledgerase-cli evidence db where' to inspect locations. Do not run 'db init' unless you intentionally want a new empty index.");
+            }
+        }
         return Result<EvidenceDatabase>::err(opened.error());
     }
     auto initialised = opened.value().initialize();
@@ -4591,7 +4772,8 @@ Result<void> CliApplication::evidenceFetch(const CliOptions& options) {
     if (options.evidenceArgs.size() < 2) {
         return Result<void>::err(
             ErrorCode::INVALID_ARGUMENT, "An evidence ID is required",
-            "Usage: ledgerase-cli evidence fetch EV-00001 [--output <dir>]");
+            "Usage: ledgerase-cli evidence fetch EV-00001 "
+            "[--output-dir <dir>| --output <dir>]");
     }
     auto database = openIndex(options, false);
     if (database.isError()) {
@@ -4611,10 +4793,15 @@ Result<void> CliApplication::evidenceFetch(const CliOptions& options) {
                                      record.value().evidenceId);
     }
 
+    // --output-dir is the flag this command documents, but --output was the
+    // first spelling shipped and is still accepted so existing scripts do not
+    // break. Prefer the explicit directory flag when both are given.
     const std::string destination =
-        options.outputFile.empty()
-            ? "evidence-export/" + record.value().evidenceId
-            : options.outputFile;
+        !options.outputDirectory.empty()
+            ? options.outputDirectory
+            : (!options.outputFile.empty()
+                   ? options.outputFile
+                   : "evidence-export/" + record.value().evidenceId);
 
     // Verify before exporting, and check collisions first, so a failed run does
     // not leave a half-exported set behind.
@@ -4768,10 +4955,29 @@ Result<void> CliApplication::evidenceDatabaseCommand(const CliOptions& options) 
         std::cout << "  Mode:   " << status.value().journalMode << "\n";
         return Result<void>::success();
     }
+    if (sub == "where") {
+        const std::string path = options.databasePath.empty() ? defaultDatabasePath() : options.databasePath;
+        std::cout << "LEDGERASE EVIDENCE DATABASE LOCATION\n\n";
+        std::cout << "  Would use: " << path << "\n";
+        std::error_code ec;
+        std::cout << "  Exists:    " << (std::filesystem::exists(path, ec) ? "yes" : "no") << "\n";
+        std::vector<std::string> candidates = {"/var/lib/ledgerase/ledgerase.db"};
+        if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0]) candidates.push_back(std::string(xdg)+"/ledgerase/ledgerase.db");
+        if (const char* home = std::getenv("HOME"); home && home[0]) candidates.push_back(std::string(home)+"/.local/state/ledgerase/ledgerase.db");
+        for (const auto& c : candidates) {
+            std::error_code ec2; auto cp = std::filesystem::weakly_canonical(std::filesystem::path(c), ec2);
+            std::string cs = ec2 ? std::filesystem::absolute(std::filesystem::path(c), ec2).string() : cp.string();
+            std::error_code ec3; auto pp = std::filesystem::weakly_canonical(std::filesystem::path(path), ec3);
+            std::string ps = ec3 ? std::filesystem::absolute(std::filesystem::path(path), ec3).string() : pp.string();
+            if (cs == ps) continue;
+            if (std::filesystem::exists(c, ec2)) std::cout << "  Also exists: " << c << "\n";
+        }
+        return Result<void>::success();
+    }
     if (sub != "status") {
         return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
                                  "Unknown evidence db action: " + sub,
-                                 "Use 'evidence db init' or 'evidence db status'.");
+                                 "Use 'evidence db init', 'evidence db status', or 'evidence db where'.");
     }
     auto database = openIndex(options, false);
     if (database.isError()) {
@@ -4792,6 +4998,7 @@ Result<void> CliApplication::evidenceDatabaseCommand(const CliOptions& options) 
     std::cout << "  Artifacts:     " << status.value().artifactCount << "\n";
     std::cout << "  Verifications: " << status.value().verificationCount << "\n";
     std::cout << "  Migrations:    " << status.value().migrationCount << "\n";
+    std::cout << "  DB in use:     " << status.value().path << "\n";
     std::cout << "\nThe database is an index. The bundles it points to are the "
                  "record.\n";
     return Result<void>::success();

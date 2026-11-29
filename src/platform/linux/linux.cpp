@@ -1536,19 +1536,70 @@ bool isLvmInUse(const std::string& devicePath) {
     return false;
 }
 
-bool isRaidInUse(const std::string& devicePath) {
+RaidStatus raidStatus(const std::string& devicePath, const std::string& sysfsBase) {
     const std::string devName = std::filesystem::path(devicePath).filename().string();
     if (devName.empty()) {
-        return false;
+        return RaidStatus::UNDETERMINED;
     }
 
-    // The target is itself an md array, or is a member of one.
+    namespace fs = std::filesystem;
     std::error_code ec;
-    if (std::filesystem::exists("/sys/block/" + devName + "/md/level", ec)) {
-        return true;
+
+    const std::string diskPath = sysfsBase + "/block/" + devName;
+    const bool diskKnown = fs::exists(diskPath, ec);
+    if (ec || !diskKnown) {
+        // A sysfs entry is the only thing that can establish the absence of
+        // RAID. Its absence is not evidence of absence.
+        return RaidStatus::UNDETERMINED;
     }
-    return std::filesystem::exists("/sys/block/" + devName + "/md", ec) &&
-           std::filesystem::is_directory("/sys/block/" + devName + "/md", ec);
+
+    // The target is itself an md array, or is a member of one. An md directory
+    // without a level file is malformed metadata, not a "no RAID" answer.
+    const std::string mdPath = diskPath + "/md";
+    const bool mdPresent = fs::exists(mdPath, ec);
+    if (ec) {
+        return RaidStatus::UNDETERMINED;
+    }
+    if (mdPresent) {
+        if (!fs::is_directory(mdPath, ec) || ec) {
+            return RaidStatus::UNDETERMINED;
+        }
+        const bool levelPresent = fs::exists(mdPath + "/level", ec);
+        if (ec || !levelPresent) {
+            return RaidStatus::UNDETERMINED;
+        }
+        return RaidStatus::IN_USE;
+    }
+
+    // Members of an assembled array are held by /sys/block/<dev>/holders/md*.
+    const std::string holdersPath = diskPath + "/holders";
+    const bool holdersPresent = fs::exists(holdersPath, ec);
+    if (ec) {
+        return RaidStatus::UNDETERMINED;
+    }
+    if (holdersPresent) {
+        if (!fs::is_directory(holdersPath, ec) || ec) {
+            return RaidStatus::UNDETERMINED;
+        }
+        for (fs::directory_iterator it(holdersPath, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const std::string holder = it->path().filename().string();
+            if (holder.rfind("md", 0) == 0) {
+                return RaidStatus::IN_USE;
+            }
+        }
+        if (ec) {
+            return RaidStatus::UNDETERMINED;
+        }
+    }
+
+    // The sysfs entry was readable and showed neither an md array nor an md
+    // holder: "not in use" is an established fact, not a default.
+    return RaidStatus::NOT_IN_USE;
+}
+
+bool isRaidInUse(const std::string& devicePath) {
+    return raidStatus(devicePath) == RaidStatus::IN_USE;
 }
 
 namespace {

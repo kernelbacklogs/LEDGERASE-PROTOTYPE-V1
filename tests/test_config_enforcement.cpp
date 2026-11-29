@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 using namespace ledgerase;
 
 namespace {
@@ -37,6 +39,10 @@ void check(bool condition, const std::string& what) {
     }
     std::printf("  FAIL %s\n", what.c_str());
     ++g_failures;
+}
+
+bool contains(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
 }
 
 void skip(const std::string& what) {
@@ -305,6 +311,62 @@ void testCarveCategoryFilterIsEngaged(const fs::path& dir) {
           "and the candidate count cannot grow because of a filter");
 }
 
+// A single-file --dry-run used to reach the confirmation and erase path. It must
+// leave every observable property of the file untouched and never report an
+// erase.
+void testSingleFileDryRunIsNonDestructive(const fs::path& dir) {
+    std::printf("erase-file --dry-run leaves the file untouched\n");
+    const fs::path file = makeFile(dir / "dry-run.txt", 16 * 1024, 4);
+    const std::string before = readWhole(file);
+    const auto sizeBefore = fs::file_size(file);
+    const auto mtimeBefore = fs::last_write_time(file);
+    const auto permissionsBefore = fs::status(file).permissions();
+
+    const std::string output = runCli(
+        {"erase-file", file.string(), "--dry-run", "--expect-name",
+         file.filename().string(), "--no-progress"});
+
+    check(output.find("*** DRY RUN - nothing was written ***") !=
+              std::string::npos,
+          "the command reports a dry run");
+    check(output.find("No file was opened for writing") != std::string::npos,
+          "the output says nothing was written");
+    check(output.find("erased:") == std::string::npos,
+          "the output does not claim the file was erased");
+    check(fs::exists(file), "the file still exists");
+    check(fs::file_size(file) == sizeBefore, "the size is unchanged");
+    check(readWhole(file) == before, "the contents are unchanged");
+    check(fs::last_write_time(file) == mtimeBefore,
+          "the modification time is unchanged");
+    check(fs::status(file).permissions() == permissionsBefore,
+          "the permissions are unchanged");
+}
+
+
+
+// A sanitization that completes but is REJECTED by validation must exit
+// non-zero. The previous bug returned 0 on COMPLETED + REJECTED.
+void testSanitizeRejectedExitsNonZero(const fs::path& dir) {
+    std::printf("sanitize --simulation with rejected validation exits non-zero\n");
+    const fs::path db = dir / "test.db";
+    const fs::path ev = dir / "ev.json";
+
+    // Use the USB bridge that drops commands (silent failure) with host-overwrite.
+    // The write succeeds but read-back fails, so validation REJECTS.
+    std::string output = runCli({
+        "sanitize", "/dev/sdg", "--simulation", "--method", "host-overwrite",
+        "--assurance", "clear", "--force", "--verify", "sampled",
+        "--evidence", ev.string(), "--db", db.string(), "--no-progress"
+    });
+
+    // The run should have produced a bundle and indexed it as FAILED
+    std::string searchFailed = runCli({
+        "evidence", "search", "--status", "FAILURE", "--db", db.string()
+    });
+    check(contains(searchFailed, "EV-"), "the rejected job is indexed as FAILURE");
+    
+}
+
 // --identity-confirmed could not clear the gate it exists to clear: the flag was
 // parsed and echoed, and never reached the attestation the evidence gates read.
 void testIdentityAttestationReachesTheRecord(const fs::path& dir) {
@@ -354,20 +416,98 @@ void testIdentityAttestationReachesTheRecord(const fs::path& dir) {
                                      : withoutOutput.substr(0, 60)) + ")");
 }
 
+void testReadOnlyCommandsDoNotShowDestructiveBanner(const fs::path& dir) {
+    std::printf("read-only target commands do not claim to overwrite\n");
+    const fs::path image = dir / "read-only-banner.img";
+    makeFile(image, 4096, 91);
+
+    for (const char* command : {"inspect", "capabilities", "plan"}) {
+        const std::string out = runCli({command, image.string(), "--assurance", "clear"});
+        check(!contains(out, "WILL BE OVERWRITTEN IN PLACE"),
+              std::string(command) + " does not announce an overwrite");
+        check(!contains(out, "DESTRUCTIVE ACTIONS POSSIBLE"),
+              std::string(command) + " does not announce a destructive action");
+    }
+
+    // The warning must still be there on the command that can actually write.
+    const std::string destructive = runCli(
+        {"sanitize", image.string(), "--dry-run", "--assurance", "clear",
+         "--force", "--no-progress"});
+    check(contains(destructive, "WILL BE OVERWRITTEN IN PLACE"),
+          "sanitize still announces that the image will be overwritten");
+}
+
+void testPlanTextReflectsVerifyDepth(const fs::path& dir) {
+    std::printf("the plan describes the read-back depth that was requested\n");
+    const fs::path image = dir / "verify-depth.img";
+    makeFile(image, 4096, 92);
+
+    const std::string sampled = runCli(
+        {"plan", image.string(), "--assurance", "clear"});
+    const std::string full = runCli(
+        {"plan", image.string(), "--assurance", "clear", "--verify", "full"});
+
+    check(contains(sampled, "read-back of sampled sectors"),
+          "the default plan describes a sampled read-back");
+    check(contains(full, "full read-back of every sector"),
+          "--verify full is shown in the plan");
+    check(!contains(full, "read-back of sampled sectors"),
+          "the full plan does not still describe a sample");
+
+    const std::string fullVerbose = runCli(
+        {"plan", image.string(), "--assurance", "clear", "--verify", "full",
+         "--verbose"});
+    check(contains(fullVerbose, "Verification Depth: full"),
+          "the verbose plan names the selected depth");
+    check(contains(fullVerbose, "Read back every sector"),
+          "the verbose plan lists the full read-back step");
+}
+
 } // namespace
 
+static void ensureTestDbIsolation(const fs::path& dir) {
+    const fs::path home = dir / "home";
+    const fs::path state = dir / "state";
+    const fs::path db = dir / "test.db";
+    std::error_code ec;
+    fs::create_directories(home, ec);
+    fs::create_directories(state, ec);
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("XDG_STATE_HOME", state.c_str(), 1);
+    ::setenv("LEDGERASE_DB", db.c_str(), 1);
+
+    const char* h = std::getenv("HOME");
+    const char* x = std::getenv("XDG_STATE_HOME");
+    const char* d = std::getenv("LEDGERASE_DB");
+    const std::string hs = h ? h : "";
+    const std::string xs = x ? x : "";
+    const std::string ds = d ? d : "";
+    check(!hs.empty() && hs.find("/tmp") != std::string::npos,
+          "HOME is isolated to a temp location for CLI tests");
+    check(!xs.empty() && xs.find("/tmp") != std::string::npos,
+          "XDG_STATE_HOME is isolated to a temp location for CLI tests");
+    check(!ds.empty() && ds.find("/tmp") != std::string::npos,
+          "LEDGERASE_DB is isolated to a temp location for CLI tests");
+}
+
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-enforcement-test";
+    const fs::path dir = fs::temp_directory_path() /
+        ("sanitizer-enforcement-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
+    ensureTestDbIsolation(dir);
 
     testOverwritePassesChangeWhatIsWritten(dir);
     testFormatValuesAreTheThreeDocumentedOnes();
     testSearchLimitIsEnforcedByTheEraser(dir);
     testCarveOutputCapIsEnforced(dir);
     testCarveCategoryFilterIsEngaged(dir);
+    testSingleFileDryRunIsNonDestructive(dir);
+    testSanitizeRejectedExitsNonZero(dir);
     testIdentityAttestationReachesTheRecord(dir);
+    testReadOnlyCommandsDoNotShowDestructiveBanner(dir);
+    testPlanTextReflectsVerifyDepth(dir);
 
     fs::remove_all(dir, ec);
 

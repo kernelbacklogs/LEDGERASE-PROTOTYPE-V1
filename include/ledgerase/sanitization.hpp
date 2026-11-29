@@ -168,9 +168,14 @@ constexpr size_t kDefaultReadBackSamples = 64;
 struct ReadBackReport {
     bool attempted = false;
     bool passed = false;
+    // Sectors attempted, read successfully, and accounted for by outcome.
     size_t samplesChecked = 0;
+    size_t samplesRead = 0;
     size_t samplesMatching = 0;
-    // Fraction of the device the samples cover. 0 when the capacity is unknown.
+    size_t samplesMismatched = 0;
+    size_t samplesFailed = 0;
+    uint64_t bytesRead = 0;
+    // Fraction of the device actually read. 0 when the capacity is unknown.
     double coveredFraction = 0.0;
     // True when every sector of the target was read, as opposed to a sample of
     // them. The two support very different statements, and the evidence has to

@@ -6,6 +6,10 @@ file(GLOB_RECURSE DEVICE_SOURCES
     device/*.cpp
 )
 
+# Local compatibility copy; it duplicates the wrappers in capability.cpp and
+# still targets the old platform types. Keep the file, but do not compile it.
+list(FILTER DEVICE_SOURCES EXCLUDE REGEX "/capability_legacy\\.cpp$")
+
 # Module 3: signature-based carving. Added alongside the others; the globs
 # below pick it up without touching the module 1 source list.
 file(GLOB_RECURSE CARVER_SOURCES
@@ -28,6 +32,10 @@ file(GLOB_RECURSE MOCK_SOURCES
 file(GLOB_RECURSE PLATFORM_SOURCES
     platform/linux/*.cpp
 )
+
+# Local work-in-progress backend; it is not wired into the current tree and does
+# not compile against the current headers. Keep the file, but do not build it.
+list(FILTER PLATFORM_SOURCES EXCLUDE REGEX "/platform_linux\\.cpp$")
 
 add_library(ledgerase-core STATIC
     ${COMMON_SOURCES}

@@ -8,6 +8,11 @@
 
 namespace ledgerase {
 
+// Keeps the free-form action list in step with the per-mechanism status rows.
+// A consumer that reads only `supported_actions` must not be told that nothing
+// is available when host overwrite is reported SUPPORTED. Idempotent.
+void reconcileSupportedActions(CapabilityInfo& caps);
+
 class CapabilityDetector {
 public:
     CapabilityDetector();

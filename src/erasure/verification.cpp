@@ -181,14 +181,39 @@ void addOverwriteReadBackEvidence(const DeviceInfo& device,
         rb.detail,
         rb.limitations
     });
-    report.result = rb.passed ? VerificationResult::PASS : VerificationResult::FAIL;
+    if (rb.passed) {
+        report.result = VerificationResult::PASS;
+    } else if (rb.samplesFailed > 0 && rb.samplesMismatched == 0) {
+        // Nothing read was wrong, but some of the target could not be read at
+        // all. That is an incomplete check, not evidence that the overwrite
+        // failed.
+        report.result = VerificationResult::INCONCLUSIVE;
+    } else {
+        report.result = VerificationResult::FAIL;
+    }
     {
         // The scope line has to distinguish a sample from an exhaustive read.
         // "Read back 64 sectors" and "read the entire target" support very
         // different statements, and reporting them the same way would let a
         // reader over-read the evidence.
         std::ostringstream scope;
-        if (rb.exhaustive) {
+        if (rb.samplesFailed > 0) {
+            if (rb.exhaustive) {
+                scope << "Read-back attempted for every one of the "
+                      << rb.samplesChecked << " sectors in the target: "
+                      << rb.samplesRead << " read, " << rb.samplesFailed
+                      << " failed";
+            } else {
+                scope << "Read-back attempted for " << rb.samplesChecked
+                      << " sectors sampled evenly across the target: "
+                      << rb.samplesRead << " read, " << rb.samplesFailed
+                      << " failed";
+            }
+            if (rb.samplesMismatched > 0) {
+                scope << ", " << rb.samplesMismatched << " mismatched";
+            }
+            scope << ". The check is incomplete, not exhaustive and not a pass.";
+        } else if (rb.exhaustive) {
             scope << "Read-back of every one of the " << rb.samplesChecked
                   << " sectors in the target (" << std::fixed
                   << std::setprecision(4) << (rb.coveredFraction * 100.0)

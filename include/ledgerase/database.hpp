@@ -196,6 +196,12 @@ public:
     // already exists rather than allocating a second Evidence ID.
     Result<EvidenceRecordRow> registerEvidence(const EvidenceRegistration& input);
 
+    // Registers and records approval in one transaction.
+    Result<EvidenceRecordRow> registerAndApprove(const EvidenceRegistration& input,
+                                                 const std::string& status,
+                                                 const std::string& approvalState,
+                                                 const std::string& reason);
+
     Result<EvidenceRecordRow> recordForEvidenceId(const std::string& evidenceId) const;
     Result<EvidenceRecordRow> recordForJob(const std::string& jobId) const;
     Result<std::vector<EvidenceArtifactRow>> artifactsFor(const std::string& evidenceId) const;

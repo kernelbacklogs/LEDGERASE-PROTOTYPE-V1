@@ -157,14 +157,41 @@ Result<SafetyReport> SafetyManager::checkDeviceSafety(const std::string& deviceP
                         "Device is not used by LVM", "", false);
     }
 
-    if (platform::linux::isRaidInUse(devicePath)) {
-        report.addCheck("RAID Check", SafetyCheckResult::WARNING,
-                        "Device appears to be part of a RAID array",
-                        "Stop RAID array before sanitization",
-                        false);
-    } else {
-        report.addCheck("RAID Check", SafetyCheckResult::PASS,
-                        "Device is not used by RAID", "", false);
+    // RAID is a property of block devices. A disk image is a regular file, so
+    // the question does not apply to it and there is no sysfs entry to consult.
+    // Everything else must establish the answer: an unknown RAID state is a
+    // blocking failure, not a warning and not a pass.
+    {
+        struct stat st;
+        const bool statOk = ::stat(devicePath.c_str(), &st) == 0;
+        if (statOk && S_ISREG(st.st_mode)) {
+            report.addCheck("RAID Check", SafetyCheckResult::PASS,
+                            "RAID does not apply to a regular file (disk image)",
+                            "", false);
+        } else {
+            switch (platform::linux::raidStatus(devicePath)) {
+                case platform::linux::RaidStatus::IN_USE:
+                    report.addCheck("RAID Check", SafetyCheckResult::WARNING,
+                                    "Device appears to be part of a RAID array",
+                                    "Stop RAID array before sanitization",
+                                    false);
+                    break;
+                case platform::linux::RaidStatus::NOT_IN_USE:
+                    report.addCheck("RAID Check", SafetyCheckResult::PASS,
+                                    "Device is not used by RAID", "", false);
+                    break;
+                case platform::linux::RaidStatus::UNDETERMINED:
+                    report.addCheck("RAID Check", SafetyCheckResult::FAIL,
+                                    "Cannot determine whether RAID uses this "
+                                    "device: sysfs did not establish an answer",
+                                    "Do not proceed on an unknown RAID state. "
+                                    "Make /sys/block/<device>/ readable and "
+                                    "re-check, or use a device whose RAID state "
+                                    "can be established.",
+                                    true);
+                    break;
+            }
+        }
     }
 
     // Whether *this process* can write to the device, asked of the kernel
