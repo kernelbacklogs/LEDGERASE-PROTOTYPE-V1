@@ -28,6 +28,7 @@
 #include "ledgerase/reporting.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -614,7 +615,7 @@ void testSimulatedSafetyIsSelfContained() {
 void testOverwritePassCountIsHonoured() {
     std::printf("the recorded pass count is the pass count performed\n");
 
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-passes-test";
+    const fs::path dir = fs::temp_directory_path() / ("sanitizer-passes-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::create_directories(dir, ec);
     const fs::path path = dir / "passes.img";
@@ -830,7 +831,7 @@ void testPolicyStatesWhichPathDecided() {
 } // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-safety-test";
+    const fs::path dir = fs::temp_directory_path() / ("sanitizer-safety-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::create_directories(dir, ec);
     const fs::path image = dir / "overwrite-target.img";

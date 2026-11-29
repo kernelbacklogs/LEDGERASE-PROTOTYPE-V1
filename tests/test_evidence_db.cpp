@@ -138,7 +138,7 @@ void testLibrarySchemaAndRegistration(const fs::path& dir) {
     }
     auto initialised = opened.value().initialize();
     check(initialised.ok(), "schema migrations apply");
-    check(opened.value().schemaVersion() == 1, "the schema version is 1");
+    check(opened.value().schemaVersion() == 3, "the schema version is 3");
     check(modeOf(dbPath) == 0600, "the database file is owner-only");
     check(modeOf(dbPath.parent_path()) == 0700,
           "the database directory is owner-only");
@@ -176,6 +176,11 @@ void testLibrarySchemaAndRegistration(const fs::path& dir) {
     auto again = opened.value().registerEvidence(registration);
     check(again.ok() && again.value().evidenceId == first.value().evidenceId,
           "registering the same job again returns the same evidence ID");
+    EvidenceRegistration changed = registration;
+    changed.record.bundleSha256 = "different-hash";
+    changed.record.bundlePath = (dir / "different.json").string();
+    auto conflict = opened.value().registerEvidence(changed);
+    check(conflict.isError(), "same job with different bundle hash is refused");
 
     auto byId = opened.value().recordForEvidenceId("EV-00001");
     check(byId.ok() && byId.value().description.empty(),
@@ -262,6 +267,75 @@ void testLibrarySchemaAndRegistration(const fs::path& dir) {
     }
 }
 
+void testStatusNormalization() {
+    std::printf("db: status normalization and case-insensitive search\n");
+    const fs::path dir = fs::temp_directory_path() /
+        ("ledgerase-status-norm-" + std::to_string(static_cast<long long>(::getpid())));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const fs::path dbPath = dir / "evidence.db";
+    // Build a schema-v1 style db with a FAILED row, then upgrade.
+    {
+        auto opened = EvidenceDatabase::open(dbPath.string(), true);
+        check(opened.ok(), "status test database opens");
+        if (opened.ok()) {
+            EvidenceRegistration reg;
+            reg.record.jobId = "job-failed";
+            reg.record.operation = "drive-erasure";
+            reg.record.status = "FAILED";
+            reg.record.bundlePath = (dir / "bundle.json").string();
+            reg.record.bundleSha256 = "deadbeef";
+            reg.record.createdAt = "2026-01-01T00:00:00Z";
+            const auto inserted = opened.value().registerEvidence(reg);
+            check(inserted.ok(), "FAILED status can be registered");
+        }
+    }
+    // Force old FAILED value in storage to simulate pre-migration data.
+    {
+        sqlite3* raw = nullptr;
+        check(sqlite3_open(dbPath.string().c_str(), &raw) == SQLITE_OK, "raw sqlite opens");
+        if (raw != nullptr) {
+            char* msg = nullptr;
+            sqlite3_exec(raw, "UPDATE evidence_records SET status='FAILED' WHERE job_id='job-failed';", nullptr, nullptr, &msg);
+            sqlite3_free(msg);
+            sqlite3_exec(raw, "UPDATE jobs SET status='FAILED', result='FAILED' WHERE job_id='job-failed';", nullptr, nullptr, &msg);
+            sqlite3_free(msg);
+            sqlite3_exec(raw, "PRAGMA user_version = 1;", nullptr, nullptr, &msg);
+            sqlite3_free(msg);
+            sqlite3_close(raw);
+        }
+    }
+    {
+        auto reopened = EvidenceDatabase::open(dbPath.string(), false);
+        check(reopened.ok(), "db reopens");
+        if (reopened.ok()) {
+            auto init = reopened.value().initialize();
+            check(init.ok(), "db migrates on initialize");
+            check(reopened.value().schemaVersion() == 3, "migration reaches schema v3");
+            const auto row = reopened.value().recordForJob("job-failed");
+            check(row.ok() && row.value().status == "FAILURE",
+                  "FAILED row migrated to FAILURE");
+            EvidenceSearchQuery q;
+            q.status = "FAILED";
+            auto byFailed = reopened.value().search(q, 50, 0, false);
+            check(byFailed.ok() && byFailed.value().total == 1,
+                  "--status FAILED alias finds FAILURE record");
+            q.status = "failure";
+            auto byLower = reopened.value().search(q, 50, 0, false);
+            check(byLower.ok() && byLower.value().total == 1,
+                  "--status is case-insensitive");
+            q.status = "FAILURE";
+            auto byCanonical = reopened.value().search(q, 50, 0, false);
+            check(byCanonical.ok() && byCanonical.value().total == 1,
+                  "canonical FAILURE status finds record");
+        }
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 void testLibraryConsistency(const fs::path& dir) {
     std::printf("library: consistency findings\n");
     const fs::path dbPath = dir / "consistency" / "c.db";
@@ -298,9 +372,59 @@ void testLibraryConsistency(const fs::path& dir) {
 }
 
 #ifdef LEDGERASE_CLI_PATH
+#include <sys/wait.h>
 // ---------------------------------------------------------------------------
 // CLI tests
 // ---------------------------------------------------------------------------
+
+void testConcurrentDbInit() {
+    std::printf("db: concurrent evidence db init is safe\n");
+    const fs::path dir = fs::temp_directory_path() /
+        ("ledgerase-db-init-race-" + std::to_string(static_cast<long long>(::getpid())));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path db = dir / "race.db";
+    const int n = 8;
+    std::vector<pid_t> pids;
+    for (int i = 0; i < n; ++i) {
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            ::execl(LEDGERASE_CLI_PATH, LEDGERASE_CLI_PATH, "evidence", "db", "init",
+                    "--db", db.string().c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        if (pid > 0) pids.push_back(pid);
+    }
+    int okCount = 0;
+    for (pid_t pid : pids) {
+        int st = 0;
+        if (::waitpid(pid, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            ++okCount;
+        }
+    }
+    check(okCount >= 1, "at least one concurrent db init succeeds");
+    auto opened = EvidenceDatabase::open(db.string(), false);
+    check(opened.ok(), "database opens after concurrent init");
+    if (opened.ok()) {
+        auto init = opened.value().initialize();
+        check(init.ok(), "database initializes after concurrent init");
+        check(opened.value().schemaVersion() == 3, "concurrent init reaches schema v3");
+        // key property: not left at user_version=1 with partial v2 columns
+        sqlite3* raw = nullptr;
+        if (sqlite3_open(db.string().c_str(), &raw) == SQLITE_OK) {
+            sqlite3_stmt* st2 = nullptr;
+            int uv = 0;
+            if (sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st2, nullptr) == SQLITE_OK &&
+                sqlite3_step(st2) == SQLITE_ROW) uv = sqlite3_column_int(st2, 0);
+            sqlite3_finalize(st2);
+            check(uv == 3, "concurrent init does not leave partial schema version");
+            sqlite3_close(raw);
+        }
+    }
+    fs::remove_all(dir, ec);
+}
+
 
 void testCliRegistration(const fs::path& dir, const fs::path& dbPath) {
     std::printf("cli: initialisation and registration\n");
@@ -311,7 +435,8 @@ void testCliRegistration(const fs::path& dir, const fs::path& dbPath) {
 
     const std::string initialised =
         runCli({"evidence", "db", "init", "--db", dbPath.string()});
-    check(contains(initialised, "initialised") && contains(initialised, "Schema: 1"),
+    check(contains(initialised, "initialised") &&
+              (contains(initialised, "Schema: 1") || contains(initialised, "Schema: 3")),
           "evidence db init creates the index");
     check(fs::exists(dbPath) && modeOf(dbPath) == 0600,
           "the database is private to its owner");
@@ -536,6 +661,105 @@ void testCliBackupRestore(const fs::path& dir) {
     check(contains(refused, "does not match") || contains(refused, "incomplete") ||
               contains(refused, "Refusing"),
           "a damaged backup is not restored");
+
+    // Path traversal in manifest must be rejected.
+    const fs::path traversal = dir / "backup-traversal";
+    runCli({"evidence", "backup", traversal.string()});
+    {
+        std::ifstream in((traversal / "backup.json").string());
+        nlohmann::json bad = nlohmann::json::parse(in, nullptr, false);
+        check(!bad.is_discarded(), "traversal backup manifest parses");
+        if (!bad.is_discarded() && bad.contains("artifacts") && !bad["artifacts"].empty()) {
+            bad["artifacts"][0]["backup_path"] = "../escape.json";
+            writeWhole(traversal / "backup.json", bad.dump(2));
+        }
+    }
+    const std::string travOut = runCli({"evidence","restore",traversal.string(),"--db",(dir/"state"/"trav.db").string(),"--force"});
+    check(contains(travOut, "escapes") || contains(travOut, "Refusing") || contains(travOut, "rejected"),
+          "restore rejects manifest path traversal");
+
+    // Invalid SQLite backup DB must be rejected.
+    const fs::path badSql = dir / "backup-badsql";
+    runCli({"evidence","backup",badSql.string()});
+    writeWhole(badSql / "ledgerase.db", "not a sqlite database\n");
+    const std::string badSqlOut = runCli({"evidence","restore",badSql.string(),"--db",(dir/"state"/"badsql.db").string(),"--force"});
+    check(contains(badSqlOut, "valid SQLite") || contains(badSqlOut, "integrity_check") || contains(badSqlOut, "rejected"),
+          "restore rejects invalid SQLite backup database");
+
+    // Schema mismatch must be rejected.
+    const fs::path badSchema = dir / "backup-badschema";
+    runCli({"evidence","backup",badSchema.string()});
+    {
+        sqlite3* raw = nullptr;
+        if (sqlite3_open_v2((badSchema/"ledgerase.db").c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr)==SQLITE_OK) {
+            sqlite3_exec(raw, "PRAGMA user_version=999;", nullptr, nullptr, nullptr);
+            sqlite3_close(raw);
+        }
+    }
+    const std::string badSchemaOut = runCli({"evidence","restore",badSchema.string(),"--db",(dir/"state"/"badschema.db").string(),"--force"});
+    check(contains(badSchemaOut, "schema version") || contains(badSchemaOut, "not supported"),
+          "restore rejects unsupported schema version");
+
+    // Live target DB must be refused.
+    const fs::path liveTarget = dir / "state" / "live.db";
+    {
+        auto opened = EvidenceDatabase::open(liveTarget.string(), true);
+        check(opened.ok(), "live target db opens");
+        if (opened.ok()) {
+            (void)opened.value().initialize();
+            sqlite3* raw = nullptr;
+            sqlite3_open_v2(liveTarget.string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+            char* err = nullptr;
+            sqlite3_exec(raw, "BEGIN EXCLUSIVE;", nullptr, nullptr, &err);
+            sqlite3_free(err);
+            const std::string liveOut = runCli({"evidence","restore",backupDir.string(),"--db",liveTarget.string(),"--force"});
+            check(contains(liveOut, "in use") || contains(liveOut, "cannot be restored") || contains(liveOut, "Refusing"),
+                  "restore refuses when target database is in use");
+            sqlite3_exec(raw, "ROLLBACK;", nullptr, nullptr, nullptr);
+            sqlite3_close(raw);
+        }
+    }
+}
+
+void testEvidenceIdNeverReused(const fs::path& dir) {
+    std::printf("db: evidence IDs are never reused\n");
+    const char* oldDb = ::getenv("LEDGERASE_DB");
+    std::string oldDbS = oldDb ? oldDb : "";
+    const char* oldEv = ::getenv("LEDGERASE_EVIDENCE_DIR");
+    std::string oldEvS = oldEv ? oldEv : "";
+    const fs::path db = dir / "id-reuse.db";
+    const fs::path evDir = dir / "id-reuse-evidence";
+    std::error_code ec; fs::create_directories(evDir, ec);
+    ::setenv("LEDGERASE_DB", db.string().c_str(), 1);
+    ::setenv("LEDGERASE_EVIDENCE_DIR", evDir.string().c_str(), 1);
+    const fs::path a = makeImage(dir, "id-a.img");
+    const fs::path b = makeImage(dir, "id-b.img");
+    const fs::path c = makeImage(dir, "id-c.img");
+    runCli({"sanitize", a.string(), "--assurance","clear","--force","--no-progress","--db",db.string()});
+    runCli({"sanitize", b.string(), "--assurance","clear","--force","--no-progress","--db",db.string()});
+    const fs::path backup = dir / "id-backup";
+    runCli({"evidence","backup",backup.string(),"--db",db.string()});
+    runCli({"sanitize", c.string(), "--assurance","clear","--force","--no-progress","--db",db.string()});
+    runCli({"evidence","restore",backup.string(),"--db",db.string(),"--force"});
+    const fs::path d = makeImage(dir, "id-d.img");
+    const std::string out = runCli({"sanitize", d.string(), "--assurance","clear","--force","--no-progress","--db",db.string()});
+    check(contains(out, "EV-00004"), "after restore, next evidence ID is not reused");
+    auto opened = EvidenceDatabase::open(db.string(), false);
+    check(opened.ok(), "db opens for id reuse check");
+    if (opened.ok()) {
+        auto init = opened.value().initialize();
+        check(init.ok(), "db initializes for id reuse check");
+        auto page = opened.value().list(100, 0, true);
+        check(page.ok(), "list works after restore");
+        if (page.ok()) {
+            bool has3=false, has4=false;
+            for (const auto& r : page.value().records) { if (r.evidenceId=="EV-00003") has3=true; if (r.evidenceId=="EV-00004") has4=true; }
+            check(!has3, "restored db does not keep post-backup EV-00003");
+            check(has4, "new record gets EV-00004");
+        }
+    }
+    if (oldDbS.empty()) ::unsetenv("LEDGERASE_DB"); else ::setenv("LEDGERASE_DB", oldDbS.c_str(), 1);
+    if (oldEvS.empty()) ::unsetenv("LEDGERASE_EVIDENCE_DIR"); else ::setenv("LEDGERASE_EVIDENCE_DIR", oldEvS.c_str(), 1);
 }
 
 void testCliConsistency(const fs::path& dir) {
@@ -608,8 +832,14 @@ int main() {
     const fs::path evidenceDir = dir / "evidence";
     ::setenv("LEDGERASE_DB", dbPath.c_str(), 1);
     ::setenv("LEDGERASE_EVIDENCE_DIR", evidenceDir.c_str(), 1);
+    ::setenv("HOME", (dir / "home").string().c_str(), 1);
+    ::setenv("XDG_STATE_HOME", (dir / "xdg-state").string().c_str(), 1);
+    std::error_code ecHome;
+    fs::create_directories(dir / "home", ecHome);
+    fs::create_directories(dir / "xdg-state", ecHome);
 
     testLibrarySchemaAndRegistration(dir);
+    testStatusNormalization();
     testLibraryConsistency(dir);
 
 #ifdef LEDGERASE_CLI_PATH
@@ -618,8 +848,10 @@ int main() {
     testCliAnnotation(dbPath);
     testCliVerificationAndFetch(dir);
     testCliBackupRestore(dir);
+    testEvidenceIdNeverReused(dir);
     testCliConsistency(dir);
     testCliPagination(dir);
+    testConcurrentDbInit();
 #else
     skip("the CLI is not built, so its evidence commands were not exercised.");
 #endif

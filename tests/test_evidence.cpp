@@ -9,6 +9,7 @@
 #include "ledgerase/ledgerase.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -544,7 +545,7 @@ void testSigning(const fs::path& dir) {
 void testNoSecretsInBundle() {
     std::printf("no key material reaches the bundle\n");
 
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-evidence-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-evidence-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::create_directories(dir, ec);
     const fs::path key = dir / "leak-key.pem";
@@ -878,7 +879,7 @@ void testPreRenameBundleStillVerifies(const fs::path& dir) {
 }
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-evidence-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-evidence-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::create_directories(dir, ec);
 

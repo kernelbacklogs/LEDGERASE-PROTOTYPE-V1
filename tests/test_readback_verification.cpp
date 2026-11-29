@@ -9,6 +9,7 @@
 #include "ledgerase/policy.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -69,7 +70,7 @@ void testFullReadUsesCapacityNotStatSize() {
 
 void testFullReadHandlesNonBlockMultiple() {
     std::printf("full read-back handles a partial final sector\n");
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-readback-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-readback-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -89,7 +90,7 @@ void testFullReadHandlesNonBlockMultiple() {
 
 void testFullReadDetectsMismatchAndShortRead() {
     std::printf("full read-back separates mismatches from read failures\n");
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-readback-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-readback-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -127,7 +128,7 @@ void testFullReadDetectsMismatchAndShortRead() {
 
 void testSampledReadAccounting() {
     std::printf("sampled read-back accounts for every requested sample\n");
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-readback-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-readback-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -191,7 +192,7 @@ void testSampledReadAccounting() {
 
 void testVerificationResultSeparatesFailureFromIncomplete() {
     std::printf("verification separates a mismatch from a read failure\n");
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-readback-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-readback-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);

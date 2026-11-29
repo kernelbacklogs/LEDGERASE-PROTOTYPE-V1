@@ -15,6 +15,7 @@
 #include "ledgerase/filesystem_capability.hpp"
 #include "evidence/reports/progress_reporter.hpp"
 #include "ledgerase/sanitization.hpp"
+#include "test_support.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace ledgerase;
 
@@ -354,14 +357,14 @@ void testSanitizeRejectedExitsNonZero(const fs::path& dir) {
     std::string output = runCli({
         "sanitize", "/dev/sdg", "--simulation", "--method", "host-overwrite",
         "--assurance", "clear", "--force", "--verify", "sampled",
-        "--evidence", ev.string(), "--database", db.string(), "--no-progress"
+        "--evidence", ev.string(), "--db", db.string(), "--no-progress"
     });
 
     // The run should have produced a bundle and indexed it as FAILED
     std::string searchFailed = runCli({
-        "evidence", "search", "--status", "FAILED", "--database", db.string()
+        "evidence", "search", "--status", "FAILURE", "--db", db.string()
     });
-    check(contains(searchFailed, "EV-"), "the rejected job is indexed as FAILED");
+    check(contains(searchFailed, "EV-"), "the rejected job is indexed as FAILURE");
     
 }
 
@@ -463,11 +466,38 @@ void testPlanTextReflectsVerifyDepth(const fs::path& dir) {
 
 } // namespace
 
+static void ensureTestDbIsolation(const fs::path& dir) {
+    const fs::path home = dir / "home";
+    const fs::path state = dir / "state";
+    const fs::path db = dir / "test.db";
+    std::error_code ec;
+    fs::create_directories(home, ec);
+    fs::create_directories(state, ec);
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("XDG_STATE_HOME", state.c_str(), 1);
+    ::setenv("LEDGERASE_DB", db.c_str(), 1);
+
+    const char* h = std::getenv("HOME");
+    const char* x = std::getenv("XDG_STATE_HOME");
+    const char* d = std::getenv("LEDGERASE_DB");
+    const std::string hs = h ? h : "";
+    const std::string xs = x ? x : "";
+    const std::string ds = d ? d : "";
+    check(!hs.empty() && hs.find("/tmp") != std::string::npos,
+          "HOME is isolated to a temp location for CLI tests");
+    check(!xs.empty() && xs.find("/tmp") != std::string::npos,
+          "XDG_STATE_HOME is isolated to a temp location for CLI tests");
+    check(!ds.empty() && ds.find("/tmp") != std::string::npos,
+          "LEDGERASE_DB is isolated to a temp location for CLI tests");
+}
+
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-enforcement-test";
+    const fs::path dir = fs::temp_directory_path() /
+        ("sanitizer-enforcement-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
+    ensureTestDbIsolation(dir);
 
     testOverwritePassesChangeWhatIsWritten(dir);
     testFormatValuesAreTheThreeDocumentedOnes();
@@ -486,6 +516,9 @@ int main() {
         std::printf("\n%d check(s) skipped: a gap, not a pass.\n", g_skipped);
     }
     if (g_failures == 0) {
+        if (g_skipped > 0) {
+            return kSkipExitCode;
+        }
         std::printf("\nAll enforcement checks passed.\n");
         return 0;
     }

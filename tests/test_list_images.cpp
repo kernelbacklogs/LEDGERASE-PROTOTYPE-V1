@@ -17,6 +17,7 @@
 #include "test_support.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -183,7 +184,7 @@ void testMissingDirectoryIsRefused(const fs::path& dir) {
 }  // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-list-images-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-list-images-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);

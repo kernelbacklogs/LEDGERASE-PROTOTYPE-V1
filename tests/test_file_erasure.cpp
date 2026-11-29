@@ -17,9 +17,11 @@
 
 #include "ledgerase/erasure.hpp"
 #include "ledgerase/filesystem_capability.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -613,7 +615,7 @@ void testTheProbeBytesAreNotInTheRecord(const fs::path& dir) {
 } // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-erasure-test";
+    const fs::path dir = fs::temp_directory_path() / ("sanitizer-erasure-test-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -638,6 +640,9 @@ int main() {
         std::printf("\n%d check(s) skipped: a gap, not a pass.\n", g_skipped);
     }
     if (g_failures == 0) {
+        if (g_skipped > 0) {
+            return kSkipExitCode;
+        }
         std::printf("\nAll file-erasure checks passed.\n");
         return 0;
     }

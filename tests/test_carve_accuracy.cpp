@@ -26,10 +26,12 @@
 
 #include "ledgerase/carving.hpp"
 #include "ledgerase/evidence.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -594,7 +596,7 @@ void testRealFilesystemScenarios(const fs::path& dir) {
 } // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "sanitizer-carve-accuracy";
+    const fs::path dir = fs::temp_directory_path() / ("sanitizer-carve-accuracy-" + std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -612,6 +614,9 @@ int main() {
         std::printf("\n%d check(s) skipped: a gap, not a pass.\n", g_skipped);
     }
     if (g_failures == 0) {
+        if (g_skipped > 0) {
+            return kSkipExitCode;
+        }
         std::printf("\nAll recovery-accuracy checks passed.\n");
         return 0;
     }

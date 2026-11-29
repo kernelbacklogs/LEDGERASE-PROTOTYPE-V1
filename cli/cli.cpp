@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -28,9 +29,66 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 
 namespace ledgerase {
 namespace {
+
+size_t optionEditDistance(const std::string& a, const std::string& b) {
+    const size_t n = a.size();
+    const size_t m = b.size();
+    std::vector<size_t> prev(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j) prev[j] = j;
+    for (size_t i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= m; ++j) {
+            const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m];
+}
+
+std::string nearestOption(const std::string& arg) {
+    static const std::vector<std::string> known = {
+        "--all-copies","--apply","--assurance","--authorization","--authorization-basis",
+        "--authorized-by","--chunk-size","--copies-not-addressed","--date","--db",
+        "--description","--dry-run","--erase-method","--evidence","--exclude",
+        "--expect-name","--expect-serial","--fetch","--follow-symlinks","--force",
+        "--format","--from","--help","-h","--identity-confirmed","--images","--include",
+        "--independent-verification","--json","--leaving-org-control","--limit",
+        "--max-recovered-bytes","--method","--minimum-score","--model","--no-interactive",
+        "--no-progress","--no-residual-search","--operation","--output","--output-dir",
+        "--overwrite-passes","--page","--passes","--probes","--public-key","--query",
+        "--recursive","-r","--residual-search-skip-reason","--residual-search-target",
+        "--retain-until","--retention","--reuse-media","--scope-note","--search-limit",
+        "--security-categorization","--select","--sign","--simulation","--sort","--status",
+        "--target-type","--to","--verbose","--verify","--verifier","--version","-v"
+    };
+    std::string best;
+    size_t bestDist = std::numeric_limits<size_t>::max();
+    for (const auto& k : known) {
+        const size_t d = optionEditDistance(arg, k);
+        if (d < bestDist) {
+            bestDist = d;
+            best = k;
+        }
+    }
+    if (bestDist <= 3) return best;
+    return {};
+}
+
+[[noreturn]] void unknownOption(const std::string& arg) {
+    std::cerr << "ERROR [2]: Unknown option: " << arg << "\n";
+    const std::string suggestion = nearestOption(arg);
+    if (!suggestion.empty()) {
+        std::cerr << "Recommended action: Did you mean " << suggestion << "?\n";
+    } else {
+        std::cerr << "Recommended action: Run 'ledgerase-cli --help' to see valid options.\n";
+    }
+    std::exit(2);
+}
 
 // Makes sure the directory an evidence document will be written into exists, and
 // is private if this run is the one that created it.
@@ -276,7 +334,7 @@ EvidenceRegistration registrationFromSanitization(const EvidenceBundle& bundle,
                 (bundle.validation.result == ValidationResult::ACCEPTED ||
                  bundle.validation.result == ValidationResult::ACCEPTED_WITH_LIMITATIONS)
             ? "SUCCESS"
-            : "FAILED";
+            : "FAILURE";
     registration.record.createdAt = bundle.generatedAt;
     registration.record.bundlePath = path;
     registration.record.bundleSha256 = sha256;
@@ -331,7 +389,7 @@ EvidenceRegistration registrationFromErase(const EraseEvidenceBundle& bundle,
     registration.record.target = bundle.targetPath;
     registration.record.targetType = bundle.targetKind;
     registration.record.status =
-        (bundle.filesFailed > 0 || bundle.filesRefused > 0) ? "FAILED" : "SUCCESS";
+        (bundle.filesFailed > 0 || bundle.filesRefused > 0) ? "FAILURE" : "SUCCESS";
     registration.record.createdAt = bundle.generatedAt;
     registration.record.bundlePath = path;
     registration.record.bundleSha256 = sha256;
@@ -383,21 +441,6 @@ EvidenceRegistration registrationFromCarve(const CarveEvidenceBundle& bundle,
     registration.artifacts.push_back(artifactRowFor(
         path, "carve-bundle", bundle.schema, bundle.generatedAt, sha256, "", false));
     return registration;
-}
-
-Result<EvidenceRecordRow> indexEvidence(const std::string& configuredPath,
-                                        const EvidenceRegistration& registration) {
-    const std::string path =
-        configuredPath.empty() ? defaultDatabasePath() : configuredPath;
-    auto opened = EvidenceDatabase::open(path, true);
-    if (opened.isError()) {
-        return Result<EvidenceRecordRow>::err(opened.error());
-    }
-    auto initialised = opened.value().initialize();
-    if (initialised.isError()) {
-        return Result<EvidenceRecordRow>::err(initialised.error());
-    }
-    return opened.value().registerEvidence(registration);
 }
 
 void reportIndexResult(const Result<EvidenceRecordRow>& indexed) {
@@ -1349,6 +1392,8 @@ int CliApplication::run(int argc, char* argv[]) {
             options.attestIndependentVerification = true;
         } else if (arg == "--identity-confirmed") {
             options.attestIdentityConfirmed = true;
+        } else if (arg == "--verifier" && i + 1 < argc) {
+            options.verifierName = argv[++i];
         } else if (arg == "--overwrite-passes" && i + 1 < argc) {
             const std::string val = argv[++i];
             char* end = nullptr;
@@ -1415,7 +1460,9 @@ int CliApplication::run(int argc, char* argv[]) {
             }
         } else if (arg == "--no-interactive") {
             options.noInteractive = true;
-        } else if (arg[0] != '-') {
+        } else if (arg[0] == '-') {
+            unknownOption(arg);
+        } else {
             const bool wantsJob = commandTakesJobId(options.command);
             if (options.command == "evidence") {
                 options.evidenceArgs.push_back(arg);
@@ -1653,7 +1700,7 @@ void CliApplication::printUsage() {
     std::cout << "                            operation, target, model or job ID.\n";
     std::cout << "  --operation <name>       evidence search: drive-erasure,\n";
     std::cout << "                            file-erasure, folder-erasure or carving.\n";
-    std::cout << "  --status <status>        evidence search: SUCCESS or FAILED.\n";
+    std::cout << "  --status <status>        evidence search: SUCCESS, FAILURE, PARTIAL_SUCCESS (FAILED is accepted as FAILURE).\n";
     std::cout << "  --model <text>           evidence search: device model.\n";
     std::cout << "  --date <YYYY-MM-DD>      evidence search: one day.\n";
     std::cout << "  --from <YYYY-MM-DD>      evidence search: earliest day.\n";
@@ -2295,10 +2342,10 @@ Result<void> CliApplication::eraseFileOrFolder(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(evidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromErase(bundle.value(), evidencePath, digest.value(),
-                                      options.description)));
+            const std::string st = (bundle.value().filesFailed > 0 || bundle.value().filesRefused > 0) ? "FAILURE" : "SUCCESS";
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) { (void)opened.value().initialize(); reportIndexResult(opened.value().registerAndApprove(registrationFromErase(bundle.value(), evidencePath, digest.value(), options.description), st, st=="SUCCESS"?"APPROVED":"DENIED", st=="SUCCESS"?"":"Erase had failures or refusals")); }
+            else reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
         }
     }
 
@@ -2587,10 +2634,9 @@ Result<void> CliApplication::carve(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(carveEvidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromCarve(carveBundle.value(), carveEvidencePath,
-                                      digest.value(), options.description)));
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) { (void)opened.value().initialize(); reportIndexResult(opened.value().registerAndApprove(registrationFromCarve(carveBundle.value(), carveEvidencePath, digest.value(), options.description), "SUCCESS", "APPROVED", "")); }
+            else reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
         }
     }
 
@@ -3564,10 +3610,19 @@ Result<void> CliApplication::sanitize(const CliOptions& options) {
     {
         const auto digest = sha256OfFileForIndex(evidencePath);
         if (digest.ok()) {
-            reportIndexResult(indexEvidence(
-                options.databasePath,
-                registrationFromSanitization(evidence, evidencePath, digest.value(),
-                                             options.description)));
+            const std::string st = (evidence.validation.result == ValidationResult::ACCEPTED ||
+                                    evidence.validation.result == ValidationResult::ACCEPTED_WITH_LIMITATIONS) ? "SUCCESS" :
+                                   (evidence.validation.result == ValidationResult::INCONCLUSIVE ? "PARTIAL_SUCCESS" : "FAILURE");
+            auto opened = EvidenceDatabase::open(options.databasePath.empty()?defaultDatabasePath():options.databasePath, true);
+            if (opened.ok()) {
+                (void)opened.value().initialize();
+                reportIndexResult(opened.value().registerAndApprove(
+                    registrationFromSanitization(evidence, evidencePath, digest.value(), options.description),
+                    st, st=="SUCCESS"?"APPROVED":(st=="PARTIAL_SUCCESS"?"APPROVED":"DENIED"),
+                    evidence.validation.reasoning));
+            } else {
+                reportIndexResult(Result<EvidenceRecordRow>::err(opened.error()));
+            }
         }
     }
 
@@ -4179,11 +4234,38 @@ namespace {
 
 constexpr int kDefaultPageSize = 10;
 
+std::string otherDefaultDatabasePath(const std::string& current) {
+    std::error_code ec;
+    const std::filesystem::path cur = std::filesystem::weakly_canonical(std::filesystem::path(current), ec);
+    const std::string curS = ec ? std::filesystem::absolute(std::filesystem::path(current), ec).string() : cur.string();
+    std::vector<std::string> candidates;
+    candidates.push_back("/var/lib/ledgerase/ledgerase.db");
+    if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0]) candidates.push_back(std::string(xdg)+"/ledgerase/ledgerase.db");
+    if (const char* home = std::getenv("HOME"); home && home[0]) candidates.push_back(std::string(home)+"/.local/state/ledgerase/ledgerase.db");
+    for (const auto& c : candidates) {
+        std::error_code ec2;
+        std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(c), ec2);
+        std::string ps = ec2 ? std::filesystem::absolute(std::filesystem::path(c), ec2).string() : p.string();
+        if (ps == curS) continue;
+        if (std::filesystem::exists(c, ec2)) return c;
+    }
+    return {};
+}
+
 Result<EvidenceDatabase> openIndex(const CliOptions& options, bool create) {
     const std::string path =
         options.databasePath.empty() ? defaultDatabasePath() : options.databasePath;
     auto opened = EvidenceDatabase::open(path, create);
     if (opened.isError()) {
+        if (!create && options.databasePath.empty() && opened.error().code() == ErrorCode::DEVICE_NOT_FOUND) {
+            const std::string other = otherDefaultDatabasePath(path);
+            if (!other.empty()) {
+                return Result<EvidenceDatabase>::err(ErrorCode::DEVICE_NOT_FOUND,
+                    "No evidence database at " + path,
+                    "Another evidence database exists at " + other + ". Use --db " + other +
+                    " to query it, or 'ledgerase-cli evidence db where' to inspect locations. Do not run 'db init' unless you intentionally want a new empty index.");
+            }
+        }
         return Result<EvidenceDatabase>::err(opened.error());
     }
     auto initialised = opened.value().initialize();
@@ -4873,10 +4955,29 @@ Result<void> CliApplication::evidenceDatabaseCommand(const CliOptions& options) 
         std::cout << "  Mode:   " << status.value().journalMode << "\n";
         return Result<void>::success();
     }
+    if (sub == "where") {
+        const std::string path = options.databasePath.empty() ? defaultDatabasePath() : options.databasePath;
+        std::cout << "LEDGERASE EVIDENCE DATABASE LOCATION\n\n";
+        std::cout << "  Would use: " << path << "\n";
+        std::error_code ec;
+        std::cout << "  Exists:    " << (std::filesystem::exists(path, ec) ? "yes" : "no") << "\n";
+        std::vector<std::string> candidates = {"/var/lib/ledgerase/ledgerase.db"};
+        if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0]) candidates.push_back(std::string(xdg)+"/ledgerase/ledgerase.db");
+        if (const char* home = std::getenv("HOME"); home && home[0]) candidates.push_back(std::string(home)+"/.local/state/ledgerase/ledgerase.db");
+        for (const auto& c : candidates) {
+            std::error_code ec2; auto cp = std::filesystem::weakly_canonical(std::filesystem::path(c), ec2);
+            std::string cs = ec2 ? std::filesystem::absolute(std::filesystem::path(c), ec2).string() : cp.string();
+            std::error_code ec3; auto pp = std::filesystem::weakly_canonical(std::filesystem::path(path), ec3);
+            std::string ps = ec3 ? std::filesystem::absolute(std::filesystem::path(path), ec3).string() : pp.string();
+            if (cs == ps) continue;
+            if (std::filesystem::exists(c, ec2)) std::cout << "  Also exists: " << c << "\n";
+        }
+        return Result<void>::success();
+    }
     if (sub != "status") {
         return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
                                  "Unknown evidence db action: " + sub,
-                                 "Use 'evidence db init' or 'evidence db status'.");
+                                 "Use 'evidence db init', 'evidence db status', or 'evidence db where'.");
     }
     auto database = openIndex(options, false);
     if (database.isError()) {
@@ -4897,6 +4998,7 @@ Result<void> CliApplication::evidenceDatabaseCommand(const CliOptions& options) 
     std::cout << "  Artifacts:     " << status.value().artifactCount << "\n";
     std::cout << "  Verifications: " << status.value().verificationCount << "\n";
     std::cout << "  Migrations:    " << status.value().migrationCount << "\n";
+    std::cout << "  DB in use:     " << status.value().path << "\n";
     std::cout << "\nThe database is an index. The bundles it points to are the "
                  "record.\n";
     return Result<void>::success();

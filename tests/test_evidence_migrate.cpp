@@ -15,6 +15,7 @@
 #include "test_support.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -47,7 +48,10 @@ bool contains(const std::string& haystack, const std::string& needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
-std::string runCli(const std::vector<std::string>& arguments) {
+std::string runCli(const fs::path& evidenceDir, const fs::path& dbPath,
+                   const std::vector<std::string>& arguments) {
+    ::setenv("LEDGERASE_EVIDENCE_DIR", evidenceDir.c_str(), 1);
+    ::setenv("LEDGERASE_DB", dbPath.c_str(), 1);
     std::string command = std::string(LEDGERASE_CLI_PATH);
     for (const std::string& argument : arguments) {
         command += " '" + argument + "'";
@@ -79,30 +83,32 @@ void writeWhole(const fs::path& path, const std::string& bytes) {
 
 // A flat bundle, written where the command would find one: directly in the
 // evidence directory, with a job-id name.
-bool makeFlatBundle(const fs::path& directory, const std::string& name) {
+bool makeFlatBundle(const fs::path& directory, const fs::path& dbPath,
+                     const std::string& name) {
     const fs::path target = directory / "medium.img";
     {
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         const std::vector<char> zeros(64 * 1024, 0);
         out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
     }
-    const std::string output = runCli({"sanitize", target.string(), "--assurance",
+    const std::string output = runCli(directory, dbPath, {"sanitize", target.string(), "--assurance",
                                        "clear", "--force", "--no-progress",
+                                       "--db", dbPath.string(),
                                        "--evidence", (directory / name).string()});
     return fs::exists(directory / name) && contains(output, "Evidence bundle written");
 }
 
-void testDryRunChangesNothing(const fs::path& dir) {
+void testDryRunChangesNothing(const fs::path& dir, const fs::path& dbPath) {
     std::printf("a dry run reports what it would do and changes nothing\n");
     const fs::path evidence = dir / "dry-run";
     fs::create_directories(evidence);
-    if (!makeFlatBundle(evidence, "20260101T000000Z-0001.json")) {
+    if (!makeFlatBundle(evidence, dbPath, "20260101T000000Z-0001.json")) {
         skip("the sanitize run did not produce a bundle here.");
         return;
     }
     const std::string before = readWhole(evidence / "20260101T000000Z-0001.json");
 
-    const std::string output = runCli({"evidence", "migrate", evidence.string()});
+    const std::string output = runCli(evidence, dbPath, {"evidence", "migrate", evidence.string()});
     check(contains(output, "would move"),
           "the dry run says what it would move");
     check(fs::exists(evidence / "20260101T000000Z-0001.json"),
@@ -113,11 +119,11 @@ void testDryRunChangesNothing(const fs::path& dir) {
           "the bundle's bytes are untouched");
 }
 
-void testApplyMovesTheFileUnchanged(const fs::path& dir) {
+void testApplyMovesTheFileUnchanged(const fs::path& dir, const fs::path& dbPath) {
     std::printf("applying the move keeps the bytes and the hash\n");
     const fs::path evidence = dir / "apply";
     fs::create_directories(evidence);
-    if (!makeFlatBundle(evidence, "20260101T000001Z-0002.json")) {
+    if (!makeFlatBundle(evidence, dbPath, "20260101T000001Z-0002.json")) {
         skip("the sanitize run did not produce a bundle here.");
         return;
     }
@@ -126,7 +132,7 @@ void testApplyMovesTheFileUnchanged(const fs::path& dir) {
     check(!before.empty(), "the bundle was written");
 
     const std::string output =
-        runCli({"evidence", "migrate", evidence.string(), "--apply"});
+        runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     check(contains(output, "moved"), "the move is reported");
     check(!fs::exists(source), "the flat bundle is no longer in the directory");
     const fs::path destination = evidence / "audit" / "20260101T000001Z-0002.json";
@@ -137,22 +143,22 @@ void testApplyMovesTheFileUnchanged(const fs::path& dir) {
     check(readWhole(destination) == before,
           "the bytes are identical: the file was moved, not re-written");
 
-    const std::string verified = runCli({"verify-log", destination.string()});
+    const std::string verified = runCli(evidence, dbPath, {"verify-log", destination.string()});
     check(contains(verified, "Content unaltered:   yes"),
           "the bundle still verifies against its own hash where it now is");
     check(contains(verified, "Event chain:         intact"),
           "and its chain is still intact");
 }
 
-void testSecondRunDoesNothing(const fs::path& dir) {
+void testSecondRunDoesNothing(const fs::path& dir, const fs::path& dbPath) {
     std::printf("a second run finds nothing left to do\n");
     const fs::path evidence = dir / "second-run";
     fs::create_directories(evidence);
-    if (!makeFlatBundle(evidence, "20260101T000002Z-0003.json")) {
+    if (!makeFlatBundle(evidence, dbPath, "20260101T000002Z-0003.json")) {
         skip("the sanitize run did not produce a bundle here.");
         return;
     }
-    runCli({"evidence", "migrate", evidence.string(), "--apply"});
+    runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     const fs::path destination = evidence / "audit" / "20260101T000002Z-0003.json";
     if (!fs::exists(destination)) {
         skip("the first run did not move the bundle.");
@@ -161,18 +167,18 @@ void testSecondRunDoesNothing(const fs::path& dir) {
     const std::string before = readWhole(destination);
 
     const std::string output =
-        runCli({"evidence", "migrate", evidence.string(), "--apply"});
+        runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     check(contains(output, "0 bundle(s) moved"),
           "the second run moved nothing");
     check(fs::exists(destination), "the moved bundle is still there");
     check(readWhole(destination) == before, "and its bytes are unchanged");
 }
 
-void testExistingDestinationIsNotOverwritten(const fs::path& dir) {
+void testExistingDestinationIsNotOverwritten(const fs::path& dir, const fs::path& dbPath) {
     std::printf("a destination that is already occupied is not overwritten\n");
     const fs::path evidence = dir / "occupied";
     fs::create_directories(evidence / "audit");
-    if (!makeFlatBundle(evidence, "20260101T000003Z-0004.json")) {
+    if (!makeFlatBundle(evidence, dbPath, "20260101T000003Z-0004.json")) {
         skip("the sanitize run did not produce a bundle here.");
         return;
     }
@@ -182,7 +188,7 @@ void testExistingDestinationIsNotOverwritten(const fs::path& dir) {
     writeWhole(destination, occupant);
 
     const std::string output =
-        runCli({"evidence", "migrate", evidence.string(), "--apply"});
+        runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     check(contains(output, "refused to overwrite"),
           "the occupied destination is refused, and said so");
     check(fs::exists(evidence / "20260101T000003Z-0004.json"),
@@ -191,11 +197,11 @@ void testExistingDestinationIsNotOverwritten(const fs::path& dir) {
           "and the file at the destination was not touched");
 }
 
-void testCorruptedBundleIsNotMoved(const fs::path& dir) {
+void testCorruptedBundleIsNotMoved(const fs::path& dir, const fs::path& dbPath) {
     std::printf("a bundle that does not verify is left where it is\n");
     const fs::path evidence = dir / "corrupt";
     fs::create_directories(evidence);
-    if (!makeFlatBundle(evidence, "20260101T000004Z-0005.json")) {
+    if (!makeFlatBundle(evidence, dbPath, "20260101T000004Z-0005.json")) {
         skip("the sanitize run did not produce a bundle here.");
         return;
     }
@@ -219,7 +225,7 @@ void testCorruptedBundleIsNotMoved(const fs::path& dir) {
     writeWhole(source, text);
 
     const std::string output =
-        runCli({"evidence", "migrate", evidence.string(), "--apply"});
+        runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     check(contains(output, "NOT VERIFIED"),
           "the damaged bundle is reported as not verified");
     check(fs::exists(source), "the damaged bundle is left where it is");
@@ -227,7 +233,7 @@ void testCorruptedBundleIsNotMoved(const fs::path& dir) {
           "and it was not moved into audit/");
 }
 
-void testReportsAreLeftAlone(const fs::path& dir) {
+void testReportsAreLeftAlone(const fs::path& dir, const fs::path& dbPath) {
     std::printf("reports/ is not touched\n");
     const fs::path evidence = dir / "reports-alone";
     fs::create_directories(evidence / "reports");
@@ -235,7 +241,7 @@ void testReportsAreLeftAlone(const fs::path& dir) {
     writeWhole(inReports, "{\"schema\": \"ledgerase.evidence_bundle/3\"}\n");
 
     const std::string output =
-        runCli({"evidence", "migrate", evidence.string(), "--apply"});
+        runCli(evidence, dbPath, {"evidence", "migrate", evidence.string(), "--apply"});
     check(fs::exists(inReports), "the file in reports/ is still there");
     check(!contains(output, "20260101T000005Z-0006.json"),
           "and it was not considered for moving");
@@ -244,17 +250,26 @@ void testReportsAreLeftAlone(const fs::path& dir) {
 }  // namespace
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "ledgerase-evidence-migrate-test";
+    const fs::path dir = fs::temp_directory_path() / ("ledgerase-evidence-migrate-test-" +
+                         std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
+    const fs::path home = dir / "home";
+    const fs::path state = dir / "state";
+    const fs::path dbPath = dir / "test.db";
+    fs::create_directories(home, ec);
+    fs::create_directories(state, ec);
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("XDG_STATE_HOME", state.c_str(), 1);
+    ::setenv("LEDGERASE_DB", dbPath.c_str(), 1);
 
-    testDryRunChangesNothing(dir);
-    testApplyMovesTheFileUnchanged(dir);
-    testSecondRunDoesNothing(dir);
-    testExistingDestinationIsNotOverwritten(dir);
-    testCorruptedBundleIsNotMoved(dir);
-    testReportsAreLeftAlone(dir);
+    testDryRunChangesNothing(dir, dbPath);
+    testApplyMovesTheFileUnchanged(dir, dbPath);
+    testSecondRunDoesNothing(dir, dbPath);
+    testExistingDestinationIsNotOverwritten(dir, dbPath);
+    testCorruptedBundleIsNotMoved(dir, dbPath);
+    testReportsAreLeftAlone(dir, dbPath);
 
     fs::remove_all(dir, ec);
 
@@ -265,7 +280,7 @@ int main() {
         if (g_skipped > 0) {
             return kSkipExitCode;
         }
-        std::printf("\nAll evidence migrate checks passed.\n");
+        std::printf("\nAll evidence migration checks passed.\n");
         return 0;
     }
     std::printf("\n%d check(s) failed.\n", g_failures);

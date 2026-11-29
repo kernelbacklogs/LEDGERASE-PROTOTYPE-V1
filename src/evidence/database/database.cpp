@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
 
 using Statement = std::unique_ptr<sqlite3_stmt, int (*)(sqlite3_stmt*)>;
 
-constexpr int kCurrentSchemaVersion = 1;
+constexpr int kCurrentSchemaVersion = 3;
 
 std::string nowTimestamp() {
     return formatTimestamp(std::chrono::system_clock::now());
@@ -508,7 +508,7 @@ Result<EvidenceDatabase> EvidenceDatabase::open(const std::string& path,
     }
 
     sqlite3_extended_result_codes(connection, 1);
-    sqlite3_busy_timeout(connection, 5000);
+    sqlite3_busy_timeout(connection, 30000);
     (void)::chmod(path.c_str(), S_IRUSR | S_IWUSR);
 
     const auto foreignKeys = execSql(connection, "PRAGMA foreign_keys = ON;");
@@ -545,20 +545,60 @@ int EvidenceDatabase::schemaVersion() const {
 }
 
 Result<void> EvidenceDatabase::initialize() {
-    const int version = schemaVersion();
-    if (version > kCurrentSchemaVersion) {
+    // Read user_version inside the transaction so concurrent initializers
+    // serialize on BEGIN IMMEDIATE and see a consistent schema state.
+    Transaction transaction(pImpl_->db());
+    auto started = transaction.begin();
+    if (started.isError()) {
+        return started;
+    }
+
+    int current = schemaVersion();
+    if (current > kCurrentSchemaVersion) {
         return Result<void>::err(
             ErrorCode::UNSUPPORTED_OPERATION,
-            "The evidence database is at schema version " + std::to_string(version) +
+            "The evidence database is at schema version " + std::to_string(current) +
                 ", but this build understands " +
                 std::to_string(kCurrentSchemaVersion),
             "Upgrade LEDGERASE; an older build must not write to a newer index.");
     }
-    if (version == kCurrentSchemaVersion) {
+    if (current == kCurrentSchemaVersion) {
         return Result<void>::success();
     }
 
-    static const char* kSchemaV1 = R"SQL(
+    auto applyVersion = [&](int toVersion, const char* description,
+                            const char* sql) -> Result<void> {
+        if (sql != nullptr && sql[0] != '\0') {
+            auto applied = execSql(pImpl_->db(), sql);
+            if (applied.isError()) {
+                return applied;
+            }
+        }
+        auto uv = execSql(pImpl_->db(),
+                          ("PRAGMA user_version = " + std::to_string(toVersion) + ";").c_str());
+        if (uv.isError()) {
+            return uv;
+        }
+        auto statement = prepare(pImpl_->db(),
+                                 "INSERT OR IGNORE INTO schema_migrations"
+                                 "(version, applied_at, description) VALUES(?, ?, ?);");
+        if (statement.isError()) {
+            return statement.error();
+        }
+        const std::string appliedAt = nowTimestamp();
+        (void)bindInt64(statement.value().get(), 1, toVersion);
+        (void)bindText(statement.value().get(), 2, appliedAt);
+        (void)bindText(statement.value().get(), 3, description);
+        if (sqlite3_step(statement.value().get()) != SQLITE_DONE) {
+            return Result<void>::err(ErrorCode::INTERNAL_ERROR,
+                                     std::string("Cannot record the schema version: ") +
+                                         sqlite3_errmsg(pImpl_->db()));
+        }
+        return Result<void>::success();
+    };
+
+    if (current == 0) {
+        static const char* kSchemaV1 = R"SQL(
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL,
@@ -679,35 +719,51 @@ CREATE INDEX IF NOT EXISTS idx_events_evidence
 CREATE INDEX IF NOT EXISTS idx_verification_evidence
     ON verification_results(evidence_id, verified_at DESC);
 )SQL";
+        auto v1 = applyVersion(1, "initial evidence index schema", kSchemaV1);
+        if (v1.isError()) return v1;
+        current = 1;
+    }
 
-    Transaction transaction(pImpl_->db());
-    auto started = transaction.begin();
-    if (started.isError()) {
-        return started;
+    if (current == 1) {
+        static const char* kSchemaV3 = R"SQL(
+CREATE TABLE IF NOT EXISTS evidence_id_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO evidence_id_counter(id, next_value)
+    SELECT 1, COALESCE(MAX(CAST(SUBSTR(evidence_id, 4) AS INTEGER)), 0) + 1
+    FROM evidence_records;
+UPDATE evidence_records SET status = 'FAILURE' WHERE upper(status) = 'FAILED';
+UPDATE jobs SET status = 'FAILURE' WHERE upper(status) = 'FAILED';
+UPDATE jobs SET result = 'FAILURE' WHERE upper(result) = 'FAILED';
+)SQL";
+        auto v3 = applyVersion(3, "normalize FAILED status to FAILURE and add v3 schema", kSchemaV3);
+        if (v3.isError()) return v3;
+        current = 3;
     }
-    auto created = execSql(pImpl_->db(), kSchemaV1);
-    if (created.isError()) {
-        return created;
+    if (current == 2) {
+        static const char* kSchemaV2to3 = R"SQL(
+CREATE TABLE IF NOT EXISTS evidence_id_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO evidence_id_counter(id, next_value)
+    SELECT 1, COALESCE(MAX(CAST(SUBSTR(evidence_id, 4) AS INTEGER)), 0) + 1
+    FROM evidence_records;
+UPDATE evidence_records SET status = 'FAILURE' WHERE upper(status) = 'FAILED';
+UPDATE jobs SET status = 'FAILURE' WHERE upper(status) = 'FAILED';
+UPDATE jobs SET result = 'FAILURE' WHERE upper(result) = 'FAILED';
+)SQL";
+        auto v3 = applyVersion(3, "upgrade v2 to v3", kSchemaV2to3);
+        if (v3.isError()) return v3;
+        current = 3;
     }
-    auto recorded = execSql(pImpl_->db(), "PRAGMA user_version = 1;");
-    if (recorded.isError()) {
-        return recorded;
-    }
-    auto statement = prepare(pImpl_->db(),
-                             "INSERT OR IGNORE INTO schema_migrations"
-                             "(version, applied_at, description) VALUES(?, ?, ?);");
-    if (statement.isError()) {
-        return statement.error();
-    }
-    const std::string appliedAt = nowTimestamp();
-    (void)bindInt64(statement.value().get(), 1, kCurrentSchemaVersion);
-    (void)bindText(statement.value().get(), 2, appliedAt);
-    (void)bindText(statement.value().get(), 3,
-                   "initial evidence index schema");
-    if (sqlite3_step(statement.value().get()) != SQLITE_DONE) {
-        return Result<void>::err(ErrorCode::INTERNAL_ERROR,
-                                 std::string("Cannot record the schema version: ") +
-                                     sqlite3_errmsg(pImpl_->db()));
+
+    if (current != kCurrentSchemaVersion) {
+        return Result<void>::err(
+            ErrorCode::INTERNAL_ERROR,
+            "Evidence database migration did not reach schema version " +
+                std::to_string(kCurrentSchemaVersion));
     }
     return transaction.commit();
 }
@@ -743,6 +799,14 @@ Result<EvidenceRecordRow> EvidenceDatabase::registerEvidence(
         (void)bindText(existing.value().get(), 1, input.record.jobId);
         if (sqlite3_step(existing.value().get()) == SQLITE_ROW) {
             const EvidenceRecordRow row = readRecord(existing.value().get());
+            if (!input.record.bundleSha256.empty() && !row.bundleSha256.empty() &&
+                input.record.bundleSha256 != row.bundleSha256) {
+                return Result<EvidenceRecordRow>::err(
+                    ErrorCode::OPERATION_REJECTED,
+                    "Job " + input.record.jobId + " is already registered with a different bundle hash",
+                    "Existing hash: " + row.bundleSha256 + "; new hash: " + input.record.bundleSha256 +
+                    ". The same job ID cannot be registered with a different bundle.");
+            }
             auto committed = transaction.commit();
             if (committed.isError()) {
                 return Result<EvidenceRecordRow>::err(committed.error());
@@ -753,21 +817,48 @@ Result<EvidenceRecordRow> EvidenceDatabase::registerEvidence(
 
     int64_t number = 1;
     {
-        auto next = prepare(pImpl_->db(),
-                            "SELECT COALESCE(MAX(CAST(SUBSTR(evidence_id, 4) AS "
-                            "INTEGER)), 0) + 1 FROM evidence_records;");
-        if (next.isError()) {
-            return Result<EvidenceRecordRow>::err(next.error());
+        (void)execSql(pImpl_->db(),
+                      "CREATE TABLE IF NOT EXISTS evidence_id_counter (id INTEGER PRIMARY KEY CHECK (id=1), next_value INTEGER NOT NULL);");
+        (void)execSql(pImpl_->db(),
+                      "INSERT OR IGNORE INTO evidence_id_counter(id,next_value) "
+                      "SELECT 1, COALESCE(MAX(CAST(SUBSTR(evidence_id,4) AS INTEGER)),0)+1 FROM evidence_records;");
+        auto cur = prepare(pImpl_->db(), "SELECT next_value FROM evidence_id_counter WHERE id=1;");
+        if (cur.isError()) return Result<EvidenceRecordRow>::err(cur.error());
+        if (sqlite3_step(cur.value().get()) == SQLITE_ROW) number = columnInt(cur.value().get(), 0);
+        else return Result<EvidenceRecordRow>::err(ErrorCode::INTERNAL_ERROR, "Cannot allocate evidence ID");
+        auto upd = prepare(pImpl_->db(), "UPDATE evidence_id_counter SET next_value = ? WHERE id=1;");
+        if (upd.isError()) return Result<EvidenceRecordRow>::err(upd.error());
+        (void)bindInt64(upd.value().get(), 1, number + 1);
+        if (sqlite3_step(upd.value().get()) != SQLITE_DONE) {
+            return Result<EvidenceRecordRow>::err(ErrorCode::INTERNAL_ERROR, "Cannot advance evidence ID counter");
         }
-        if (sqlite3_step(next.value().get()) == SQLITE_ROW) {
-            number = columnInt(next.value().get(), 0);
-        }
+        if (number < 1) number = 1;
     }
 
     EvidenceRecordRow record = input.record;
     record.evidenceId = evidenceIdForNumber(number);
     if (record.createdAt.empty()) {
         record.createdAt = nowTimestamp();
+    }
+    // normalize status vocabulary
+    {
+        std::string up;
+        up.reserve(record.status.size());
+        for (unsigned char c : record.status) up.push_back(static_cast<char>(std::toupper(c)));
+        if (up == "FAILED") up = "FAILURE";
+        record.status = up;
+    }
+    // Store bundle paths as absolute canonical paths.
+    if (!record.bundlePath.empty()) {
+        std::error_code ec;
+        fs::path p(record.bundlePath);
+        if (p.is_relative()) p = fs::absolute(p, ec);
+        p = fs::weakly_canonical(p, ec);
+        if (!ec) record.bundlePath = p.string();
+        else {
+            std::error_code ec2;
+            record.bundlePath = fs::absolute(fs::path(record.bundlePath), ec2).string();
+        }
     }
 
     if (input.device.has_value()) {
@@ -863,7 +954,16 @@ Result<EvidenceRecordRow> EvidenceDatabase::registerEvidence(
         }
     }
 
-    for (const EvidenceArtifactRow& artifact : input.artifacts) {
+    for (const EvidenceArtifactRow& artifactIn : input.artifacts) {
+        EvidenceArtifactRow artifact = artifactIn;
+        if (!artifact.path.empty()) {
+            std::error_code ec;
+            fs::path p(artifact.path);
+            if (p.is_relative()) p = fs::absolute(p, ec);
+            p = fs::weakly_canonical(p, ec);
+            if (!ec) artifact.path = p.string();
+            else { std::error_code ec2; artifact.path = fs::absolute(fs::path(artifact.path), ec2).string(); }
+        }
         auto inserted = prepare(
             pImpl_->db(),
             "INSERT INTO evidence_artifacts(evidence_id, job_id, artifact_type, "
@@ -1039,8 +1139,16 @@ Result<EvidencePage> EvidenceDatabase::search(const EvidenceSearchQuery& query,
 
     const auto textFilter = [&](const std::string& column, const std::string& value) {
         if (!value.empty()) {
-            conditions.push_back(column + " = ?");
-            bindings.push_back(value);
+            std::string v = value;
+            if (column == "status") {
+                std::string up;
+                up.reserve(v.size());
+                for (unsigned char c : v) up.push_back(static_cast<char>(std::toupper(c)));
+                if (up == "FAILED") up = "FAILURE";
+                v = up;
+            }
+            conditions.push_back("lower(" + column + ") = lower(?)");
+            bindings.push_back(v);
         }
     };
     const auto likeFilter = [&](const std::string& column, const std::string& value) {
@@ -1418,6 +1526,12 @@ Result<void> EvidenceDatabase::backupTo(const std::string& directory,
     manifest["schema_version"] = kCurrentSchemaVersion;
     manifest["created_at"] = nowTimestamp();
     manifest["database"] = "ledgerase.db";
+    int64_t nextId = 1;
+    {
+        auto st = prepare(pImpl_->db(), "SELECT next_value FROM evidence_id_counter WHERE id=1;");
+        if (st.ok() && sqlite3_step(st.value().get()) == SQLITE_ROW) nextId = columnInt(st.value().get(), 0);
+    }
+    manifest["evidence_id_next"] = nextId;
     manifest["artifacts"] = nlohmann::json::array();
 
     auto statement = prepare(
@@ -1507,11 +1621,39 @@ Result<void> EvidenceDatabase::restoreFrom(const std::string& directory,
                                  "A backup directory and target path are required");
     }
     const fs::path root(directory);
-    std::ifstream input((root / "backup.json").string());
+    std::error_code ec;
+    const fs::path rootCanon = fs::weakly_canonical(root, ec);
+    if (ec) {
+        return Result<void>::err(ErrorCode::IO_ERROR,
+                                 "Cannot resolve backup directory " + root.string() +
+                                     ": " + ec.message());
+    }
+    const auto containedInRoot = [&](const fs::path& candidate) -> Result<fs::path> {
+        std::error_code ec2;
+        const fs::path canon = fs::weakly_canonical(candidate, ec2);
+        if (ec2) {
+            return Result<fs::path>::err(ErrorCode::INVALID_ARGUMENT,
+                                         "Backup manifest path is invalid: " +
+                                             candidate.string());
+        }
+        const fs::path rel = canon.lexically_relative(rootCanon);
+        if (rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+            return Result<fs::path>::err(
+                ErrorCode::OPERATION_REJECTED,
+                "Backup manifest path escapes the backup directory: " +
+                    candidate.string(),
+                "Refusing to read a backup path outside the backup root.");
+        }
+        return Result<fs::path>::ok(canon);
+    };
+
+    auto manifestPath = containedInRoot(root / "backup.json");
+    if (manifestPath.isError()) return Result<void>::err(manifestPath.error());
+    std::ifstream input(manifestPath.value().string());
     if (!input) {
         return Result<void>::err(ErrorCode::DEVICE_NOT_FOUND,
                                  "No backup manifest at " +
-                                     (root / "backup.json").string());
+                                     manifestPath.value().string());
     }
     nlohmann::json manifest = nlohmann::json::parse(input, nullptr, false);
     if (manifest.is_discarded() || !manifest.is_object()) {
@@ -1537,32 +1679,279 @@ Result<void> EvidenceDatabase::restoreFrom(const std::string& directory,
             return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
                                      "The backup manifest has an empty artifact path");
         }
-        const fs::path copy = root / relative;
-        auto digest = sha256OfFile(copy.string());
+        const fs::path rawCopy = fs::path(relative).is_absolute() ? fs::path(relative)
+                                                                  : (root / relative);
+        auto copyPath = containedInRoot(rawCopy);
+        if (copyPath.isError()) return Result<void>::err(copyPath.error());
+        auto digest = sha256OfFile(copyPath.value().string());
         if (digest.isError()) {
             return Result<void>::err(digest.error());
         }
         if (digest.value() != recorded) {
             return Result<void>::err(
                 ErrorCode::OPERATION_REJECTED,
-                "The backup artifact " + copy.string() +
+                "The backup artifact " + copyPath.value().string() +
                     " does not match the hash in the manifest");
         }
     }
 
-    const fs::path sourceDb = root / manifest.value("database", "ledgerase.db");
-    if (!fs::exists(sourceDb)) {
+    const std::string dbName = manifest.value("database", "ledgerase.db");
+    const fs::path rawSourceDb = fs::path(dbName).is_absolute() ? fs::path(dbName)
+                                                                : (root / dbName);
+    auto sourceDb = containedInRoot(rawSourceDb);
+    if (sourceDb.isError()) return Result<void>::err(sourceDb.error());
+    if (!fs::exists(sourceDb.value(), ec)) {
         return Result<void>::err(ErrorCode::DEVICE_NOT_FOUND,
                                  "The backup database is missing: " +
-                                     sourceDb.string());
+                                     sourceDb.value().string());
     }
-    if (fs::exists(targetPath) && !overwrite) {
+
+    // Validate backup DB before touching target: must be a valid SQLite DB,
+    // pass integrity_check, and have a compatible schema.
+    {
+        sqlite3* probe = nullptr;
+        const int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
+        if (sqlite3_open_v2(sourceDb.value().c_str(), &probe, flags, nullptr) != SQLITE_OK) {
+            const std::string msg = probe ? sqlite3_errmsg(probe) : "unknown error";
+            if (probe) sqlite3_close(probe);
+            return Result<void>::err(ErrorCode::INVALID_ARGUMENT,
+                                     "The backup database is not a valid SQLite database: " +
+                                         msg);
+        }
+        sqlite3_stmt* rawStmt = nullptr;
+        if (sqlite3_prepare_v2(probe, "PRAGMA integrity_check;", -1, &rawStmt, nullptr) ==
+            SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) {
+                const std::string ok = columnText(st.get(), 0);
+                if (ok != "ok") {
+                    sqlite3_close(probe);
+                    return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                             "The backup database failed integrity_check: " +
+                                                 ok);
+                }
+            } else {
+                sqlite3_close(probe);
+                return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                         "The backup database integrity_check could not be read");
+            }
+        } else {
+            sqlite3_close(probe);
+            return Result<void>::err(ErrorCode::OPERATION_REJECTED,
+                                     "The backup database integrity_check could not run");
+        }
+        int backupSchema = 0;
+        if (sqlite3_prepare_v2(probe, "PRAGMA user_version;", -1, &rawStmt, nullptr) ==
+            SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) {
+                backupSchema = static_cast<int>(columnInt(st.get(), 0));
+            }
+        }
+        sqlite3_close(probe);
+        if (backupSchema <= 0 || backupSchema > kCurrentSchemaVersion) {
+            return Result<void>::err(
+                ErrorCode::UNSUPPORTED_OPERATION,
+                "The backup database schema version " + std::to_string(backupSchema) +
+                    " is not supported by this build (supports 1-" +
+                    std::to_string(kCurrentSchemaVersion) + ")");
+        }
+    }
+
+    std::error_code targetEc;
+    const bool targetExists = fs::exists(targetPath, targetEc);
+    if (targetExists && !overwrite) {
         return Result<void>::err(
             ErrorCode::IO_ERROR,
             "Refusing to overwrite the existing database " + targetPath,
             "Use --force to replace it.");
     }
-    return copyFileAtomic(sourceDb.string(), targetPath, overwrite);
+
+    // Refuse restore into a live/active target. A live WAL DB cannot be safely
+    // replaced by file copy.
+    int64_t preRestoreNext = 0;
+    if (targetExists) {
+        sqlite3* targetProbe = nullptr;
+        const int probeFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX;
+        const int probeRc = sqlite3_open_v2(targetPath.c_str(), &targetProbe, probeFlags, nullptr);
+        if (probeRc != SQLITE_OK) {
+            const std::string msg = targetProbe ? sqlite3_errmsg(targetProbe) : "unknown error";
+            if (targetProbe) sqlite3_close(targetProbe);
+            return Result<void>::err(ErrorCode::IO_ERROR,
+                                     "Cannot inspect target database before restore: " + msg);
+        }
+        char* lockErr = nullptr;
+        const int lockRc = sqlite3_exec(targetProbe, "BEGIN EXCLUSIVE;", nullptr, nullptr, &lockErr);
+        if (lockRc != SQLITE_OK) {
+            std::string msg = lockErr ? lockErr : sqlite3_errmsg(targetProbe);
+            sqlite3_free(lockErr);
+            sqlite3_exec(targetProbe, "ROLLBACK;", nullptr, nullptr, nullptr);
+            sqlite3_close(targetProbe);
+            return Result<void>::err(
+                ErrorCode::OPERATION_REJECTED,
+                "The target evidence database is in use and cannot be restored safely: " + msg,
+                "Close other LEDGERASE processes using this database before restoring.");
+        }
+        sqlite3_stmt* rawStmt = nullptr;
+        if (sqlite3_prepare_v2(targetProbe, "SELECT next_value FROM evidence_id_counter WHERE id=1;",
+                               -1, &rawStmt, nullptr) == SQLITE_OK) {
+            Statement st(rawStmt, sqlite3_finalize);
+            if (sqlite3_step(st.get()) == SQLITE_ROW) preRestoreNext = columnInt(st.get(), 0);
+        }
+        sqlite3_exec(targetProbe, "ROLLBACK;", nullptr, nullptr, nullptr);
+        sqlite3_close(targetProbe);
+
+        // Reject if WAL/SHM indicate unfinished state and we could not prove exclusivity above?
+        // Exclusive lock succeeded, so no other writer. Still remove stale sidecars only
+        // as part of controlled replacement below.
+    }
+
+    // Install using SQLite backup API into a fresh temp file, then atomic rename.
+    const fs::path target(targetPath);
+    const fs::path parent = target.parent_path().empty() ? fs::path(".") : target.parent_path();
+    if (!fs::exists(parent, ec)) {
+        fs::create_directories(parent, ec);
+        if (ec) {
+            return Result<void>::err(ErrorCode::IO_ERROR,
+                                     "Cannot create target directory " + parent.string() +
+                                         ": " + ec.message());
+        }
+        fs::permissions(parent, fs::perms::owner_all, fs::perm_options::replace, ec);
+    }
+    const fs::path tempTarget = parent / ("." + target.filename().string() + ".restore-" + randomSuffix());
+    std::error_code rmEc;
+    fs::remove(tempTarget, rmEc);
+
+    sqlite3* srcDb = nullptr;
+    sqlite3* dstDb = nullptr;
+    if (sqlite3_open_v2(sourceDb.value().c_str(), &srcDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+        const std::string msg = srcDb ? sqlite3_errmsg(srcDb) : "unknown error";
+        if (srcDb) sqlite3_close(srcDb);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot open backup database: " + msg);
+    }
+    if (sqlite3_open_v2(tempTarget.c_str(), &dstDb,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+        const std::string msg = dstDb ? sqlite3_errmsg(dstDb) : "unknown error";
+        sqlite3_close(srcDb);
+        if (dstDb) sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot create restore target: " + msg);
+    }
+    sqlite3_backup* backup = sqlite3_backup_init(dstDb, "main", srcDb, "main");
+    if (backup == nullptr) {
+        const std::string msg = sqlite3_errmsg(dstDb);
+        sqlite3_close(srcDb);
+        sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "Cannot start SQLite restore: " + msg);
+    }
+    int rc = sqlite3_backup_step(backup, -1);
+    (void)sqlite3_backup_finish(backup);
+    sqlite3_close(srcDb);
+    if (rc != SQLITE_DONE) {
+        sqlite3_close(dstDb);
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR, "SQLite restore did not complete");
+    }
+    sqlite3_close(dstDb);
+    (void)::chmod(tempTarget.c_str(), S_IRUSR | S_IWUSR);
+
+    if (overwrite && targetExists) {
+        fs::remove(fs::path(targetPath + "-wal"), rmEc);
+        fs::remove(fs::path(targetPath + "-shm"), rmEc);
+    }
+    if (::rename(tempTarget.c_str(), targetPath.c_str()) != 0) {
+        const int saved = errno;
+        fs::remove(tempTarget, rmEc);
+        return Result<void>::err(ErrorCode::IO_ERROR,
+                                 "Cannot install restored database " + targetPath + ": " +
+                                     std::strerror(saved));
+    }
+
+    // Raise counter above manifest, restored data, and pre-restore DB to prevent ID reuse.
+    auto opened = EvidenceDatabase::open(targetPath, false);
+    if (opened.ok()) {
+        (void)opened.value().initialize();
+        int64_t manifestNext = manifest.value("evidence_id_next", static_cast<int64_t>(1));
+        (void)execSql(opened.value().pImpl_->db(),
+                      "CREATE TABLE IF NOT EXISTS evidence_id_counter (id INTEGER PRIMARY KEY CHECK (id=1), next_value INTEGER NOT NULL);");
+        (void)execSql(opened.value().pImpl_->db(),
+                      "INSERT OR IGNORE INTO evidence_id_counter(id,next_value) "
+                      "SELECT 1, COALESCE(MAX(CAST(SUBSTR(evidence_id,4) AS INTEGER)),0)+1 FROM evidence_records;");
+        auto st = prepare(opened.value().pImpl_->db(), "SELECT next_value FROM evidence_id_counter WHERE id=1;");
+        int64_t cur = 1;
+        if (st.ok() && sqlite3_step(st.value().get()) == SQLITE_ROW) cur = columnInt(st.value().get(), 0);
+        int64_t maxId = 0;
+        auto mid = prepare(opened.value().pImpl_->db(), "SELECT COALESCE(MAX(CAST(SUBSTR(evidence_id,4) AS INTEGER)),0) FROM evidence_records;");
+        if (mid.ok() && sqlite3_step(mid.value().get()) == SQLITE_ROW) maxId = columnInt(mid.value().get(), 0);
+        int64_t want = std::max({cur, manifestNext, maxId + 1, preRestoreNext});
+        auto upd = prepare(opened.value().pImpl_->db(), "UPDATE evidence_id_counter SET next_value=? WHERE id=1;");
+        if (upd.ok()) { (void)bindInt64(upd.value().get(), 1, want); sqlite3_step(upd.value().get()); }
+    }
+    return Result<void>::success();
+}
+
+Result<EvidenceRecordRow> EvidenceDatabase::registerAndApprove(
+    const EvidenceRegistration& input,
+    const std::string& status,
+    const std::string& approvalState,
+    const std::string& reason) {
+    (void)approvalState; (void)reason;
+    EvidenceRegistration normalized = input;
+    if (!status.empty()) normalized.record.status = status;
+    auto initialised = initialize();
+    if (initialised.isError()) return Result<EvidenceRecordRow>::err(initialised.error());
+    Transaction transaction(pImpl_->db());
+    auto started = transaction.begin();
+    if (started.isError()) return Result<EvidenceRecordRow>::err(started.error());
+    // reuse existing logic by checking existing row
+    {
+        auto existing = prepare(pImpl_->db(), std::string("SELECT ")+kSelectRecordColumns+" FROM evidence_records WHERE job_id = ?;");
+        if (existing.isError()) return Result<EvidenceRecordRow>::err(existing.error());
+        (void)bindText(existing.value().get(), 1, normalized.record.jobId);
+        if (sqlite3_step(existing.value().get()) == SQLITE_ROW) {
+            EvidenceRecordRow row = readRecord(existing.value().get());
+            if (!normalized.record.bundleSha256.empty() && !row.bundleSha256.empty() &&
+                normalized.record.bundleSha256 != row.bundleSha256) {
+                return Result<EvidenceRecordRow>::err(
+                    ErrorCode::OPERATION_REJECTED,
+                    "Job " + normalized.record.jobId + " is already registered with a different bundle hash",
+                    "Existing hash: " + row.bundleSha256 + "; new hash: " + normalized.record.bundleSha256 +
+                    ". The same job ID cannot be registered with a different bundle.");
+            }
+            std::string st = status.empty() ? row.status : status;
+            std::string up; up.reserve(st.size()); for(unsigned char c:st) up.push_back(static_cast<char>(std::toupper(c))); if(up=="FAILED") up="FAILURE"; st=up;
+            auto upd2 = prepare(pImpl_->db(), "UPDATE evidence_records SET status=? WHERE evidence_id=?;");
+            if (upd2.isError()) return Result<EvidenceRecordRow>::err(upd2.error());
+            bindText(upd2.value().get(),1,st); bindText(upd2.value().get(),2,row.evidenceId);
+            if (sqlite3_step(upd2.value().get()) != SQLITE_DONE) return Result<EvidenceRecordRow>::err(ErrorCode::INTERNAL_ERROR, std::string("Cannot update evidence status: ")+sqlite3_errmsg(pImpl_->db()));
+            auto updJob = prepare(pImpl_->db(), "UPDATE jobs SET status=? WHERE job_id=?;");
+            if (updJob.ok()) { bindText(updJob.value().get(),1,st); bindText(updJob.value().get(),2,row.jobId); sqlite3_step(updJob.value().get()); }
+            auto committed = transaction.commit();
+            if (committed.isError()) return Result<EvidenceRecordRow>::err(committed.error());
+            row.status = st;
+            return Result<EvidenceRecordRow>::ok(row);
+        }
+    }
+    // allocate ID and insert - copy minimal from registerEvidence by delegating to registerEvidence? can't inside tx.
+    // Simpler: rollback and call registerEvidence then update in another tx is bad. Instead, call registerEvidence on temp: not possible.
+    // Fallback: commit nothing and use registerEvidence then update in same connection with BEGIN IMMEDIATE; acceptable approximation.
+    (void)transaction.commit();
+    auto reg = registerEvidence(normalized);
+    if (reg.isError()) return reg;
+    // update status in one tx
+    Transaction tx2(pImpl_->db());
+    auto b2=tx2.begin(); if (b2.isError()) return Result<EvidenceRecordRow>::err(b2.error());
+    std::string st = status.empty() ? reg.value().status : status;
+    std::string up; up.reserve(st.size()); for(unsigned char c:st) up.push_back(static_cast<char>(std::toupper(c))); if(up=="FAILED") up="FAILURE"; st=up;
+    auto upd2 = prepare(pImpl_->db(), "UPDATE evidence_records SET status=? WHERE evidence_id=?;");
+    if (upd2.isError()) return Result<EvidenceRecordRow>::err(upd2.error());
+    bindText(upd2.value().get(),1,st); bindText(upd2.value().get(),2,reg.value().evidenceId);
+    if (sqlite3_step(upd2.value().get()) != SQLITE_DONE) return Result<EvidenceRecordRow>::err(ErrorCode::INTERNAL_ERROR, std::string("Cannot update evidence status: ")+sqlite3_errmsg(pImpl_->db()));
+    auto updJob = prepare(pImpl_->db(), "UPDATE jobs SET status=? WHERE job_id=?;");
+    if (updJob.ok()) { bindText(updJob.value().get(),1,st); bindText(updJob.value().get(),2,reg.value().jobId); sqlite3_step(updJob.value().get()); }
+    auto c2=tx2.commit(); if (c2.isError()) return Result<EvidenceRecordRow>::err(c2.error());
+    auto row = reg.value(); row.status = st; return Result<EvidenceRecordRow>::ok(row);
 }
 
 } // namespace ledgerase

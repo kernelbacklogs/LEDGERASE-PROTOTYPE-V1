@@ -15,6 +15,7 @@
 #include "test_support.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -46,7 +47,7 @@ const SafetyCheck* findCheck(const SafetyReport& report, const std::string& name
 struct Fixture {
     fs::path root;
 
-    Fixture() : root(fs::temp_directory_path() / "ledgerase-raid-status-test") {
+    Fixture() : root(fs::temp_directory_path() / ("ledgerase-raid-status-test-" + std::to_string(static_cast<long long>(::getpid())))) {
         std::error_code ec;
         fs::remove_all(root, ec);
         fs::create_directories(root / "block", ec);
