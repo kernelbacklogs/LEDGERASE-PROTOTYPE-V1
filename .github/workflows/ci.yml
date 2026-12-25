@@ -16,7 +16,7 @@ name: CI
 
 on:
   push:
-    branches: [main, public, master]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -42,7 +42,7 @@ jobs:
             cli: "OFF"
     steps:
       - name: Check out
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@v5
 
       - name: Install build dependencies
         run: |
